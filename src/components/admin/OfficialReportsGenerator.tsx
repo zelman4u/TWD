@@ -37,6 +37,7 @@ import { Consumer, MeterReading, WaterMeter, Barangay, MeterReader, User } from 
 import {
   calculateWaterTariff,
   calculateFranchiseTax,
+  getCanonicalBillSettlement,
   getEffectiveRatePerM3,
   getReadingTotalAssessment
 } from '../../utils/tariffCalculator';
@@ -387,10 +388,11 @@ export const OfficialReportsGenerator: React.FC<OfficialReportsGeneratorProps> =
 
       const m3 = Math.max(0, Number(r.consumption) || 0);
       const classification = r.classification || 'Residential';
-      const billAmt = getReadingTotalAssessment(r, classification === 'Commercial' ? 'Commercial' : 'Residential').totalBeforeDue;
-      const isPaid = r.paymentStatus === 'paid';
-      const paidAmt = isPaid ? (r.paidAmount || billAmt) : (r.paidAmount || 0);
-      const pendingAmt = isPaid ? 0 : Math.max(0, billAmt - paidAmt);
+      const settlement = getCanonicalBillSettlement(r, classification === 'Commercial' ? 'Commercial' : 'Residential');
+      const billAmt = settlement.grossTotal;
+      const isPaid = settlement.isCleared;
+      const paidAmt = settlement.paidAmount;
+      const pendingAmt = settlement.remainingBalance;
       const isAbnormal = r.status === 'flagged_abnormal' || m3 > 45 || (r.previousReading > 0 && m3 === 0);
 
       if (classification === 'Commercial') {
@@ -417,7 +419,7 @@ export const OfficialReportsGenerator: React.FC<OfficialReportsGeneratorProps> =
         billedAmount: billAmt,
         paidAmount: paidAmt,
         pendingAmount: pendingAmt,
-        paymentStatus: r.paymentStatus || 'unpaid',
+        paymentStatus: settlement.paymentStatus,
         readingStatus: r.status,
         readingDate: r.readingDate || r.meterReaderDate || '2026-08-03',
         reader: r.meterReaderName || brgyMap[bName].assignedReader,
@@ -537,10 +539,10 @@ export const OfficialReportsGenerator: React.FC<OfficialReportsGeneratorProps> =
         };
       }
       const m3 = Math.max(0, Number(rdg.consumption) || 0);
-      const bAmt = getReadingTotalAssessment(rdg, rdg.classification === 'Commercial' ? 'Commercial' : 'Residential').totalBeforeDue;
-      const isPaid = rdg.paymentStatus === 'paid';
-      const pAmt = isPaid ? bAmt : (rdg.paidAmount || 0);
-      const pend = isPaid ? 0 : Math.max(0, bAmt - pAmt);
+      const settlement = getCanonicalBillSettlement(rdg, rdg.classification === 'Commercial' ? 'Commercial' : 'Residential');
+      const bAmt = settlement.grossTotal;
+      const pAmt = settlement.paidAmount;
+      const pend = settlement.remainingBalance;
 
       map[rName].totalRead += 1;
       map[rName].totalM3 += m3;

@@ -140,6 +140,7 @@ import {
   computeAccountOutstandingBalance,
   computeHistoricalArrearsForReading,
   computeDefaultDueDate,
+  deriveBillingPeriodFromSchedule,
   getActiveTariffConfig,
   getCanonicalBillSettlement,
   getEffectiveRatePerM3,
@@ -512,16 +513,20 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
     currentReading: string;
     notes: string;
     sourceReadingId: string;
-  }>({
-    isOpen: false,
-    accountNumber: '',
-    billingPeriod: new Date().toLocaleDateString('en-US', { month: 'long', year: 'numeric' }),
-    readingDate: new Date().toISOString().split('T')[0],
-    dueDate: computeDefaultDueDate(),
-    previousReading: '00000',
-    currentReading: '00000',
-    notes: '',
-    sourceReadingId: '',
+  }>(() => {
+    const todayStr = new Date().toISOString().split('T')[0];
+    const defaultDue = computeDefaultDueDate(todayStr);
+    return {
+      isOpen: false,
+      accountNumber: '',
+      billingPeriod: deriveBillingPeriodFromSchedule(todayStr, defaultDue),
+      readingDate: todayStr,
+      dueDate: defaultDue,
+      previousReading: '00000',
+      currentReading: '00000',
+      notes: '',
+      sourceReadingId: '',
+    };
   });
 
 
@@ -1555,7 +1560,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                 tariffBaselineSchema: OFFICIAL_TARIFF_BASELINE_SCHEMA,
                 readingDate: ar.readingDate || new Date().toISOString().split('T')[0],
                 submittedAt: ar.submittedAt || new Date().toISOString(),
-                billingPeriod: ar.billingPeriod || new Date().toLocaleDateString('en-US', { month: 'long', year: 'numeric' }),
+                billingPeriod: ar.billingPeriod || deriveBillingPeriodFromSchedule(ar.readingDate, ar.dueDate),
                 meterReaderName: ar.readerName || ar.meterReaderName || 'Field Meter Officer',
                 readerId: ar.readerId,
                 route: ar.route || matchedConsumer?.barangay || 'Poblacion',
@@ -4015,7 +4020,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
       const existingPaid = Math.min(totalDue, Math.max(0, Math.round((Number(r.paidAmount) || 0) * 100) / 100));
       const nextRemaining = Math.max(0, Math.round((totalDue - existingPaid) * 100) / 100);
       const nextPayStatus: 'paid' | 'partial' | 'unpaid' =
-        r.paymentStatus === 'paid' || (totalDue > 0 && nextRemaining <= 0.009)
+        r.paymentStatus === 'paid' || totalDue <= 0.01 || nextRemaining <= 0.009
           ? 'paid'
           : existingPaid > 0 || r.paymentStatus === 'partial'
             ? 'partial'
@@ -4257,15 +4262,16 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
             : 0)
       : fallbackBaseline;
     const rDate = unbilledMatch?.readingDate || new Date().toISOString().split('T')[0];
+    const dDate = unbilledMatch?.dueDate || computeDefaultDueDate(rDate);
 
     setCreateBillModal({
       isOpen: true,
       accountNumber: acc,
       billingPeriod:
         unbilledMatch?.billingPeriod ||
-        new Date().toLocaleDateString('en-US', { month: 'long', year: 'numeric' }),
+        deriveBillingPeriodFromSchedule(rDate, dDate),
       readingDate: rDate,
-      dueDate: unbilledMatch?.dueDate || computeDefaultDueDate(rDate),
+      dueDate: dDate,
       previousReading: formatOdometerReading(basePrev),
       currentReading: formatOdometerReading(baseCurr),
       notes: unbilledMatch?.notes || '',
@@ -4302,9 +4308,9 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
       toast.warning('Zero Consumption', 'Consumption must be at least 1 m³ to generate an official water bill.');
       return;
     }
-    const periodLabel = createBillModal.billingPeriod.trim() || new Date().toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
     const readDate = createBillModal.readingDate || new Date().toISOString().split('T')[0];
     const dueLabel = createBillModal.dueDate.trim() || computeDefaultDueDate(readDate);
+    const periodLabel = createBillModal.billingPeriod.trim() || deriveBillingPeriodFromSchedule(readDate, dueLabel);
     const cls: 'Residential' | 'Commercial' = targetConsumer.consumerType === 'Commercial' ? 'Commercial' : 'Residential';
 
     const existingIdx = createBillModal.sourceReadingId
@@ -4391,9 +4397,9 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
       amountAfterDueDate: afterDue,
       appliedTariffVersion: activeCfg.version,
       tariffBaselineSchema: OFFICIAL_TARIFF_BASELINE_SCHEMA,
-      paymentStatus: 'unpaid',
+      paymentStatus: totalDue <= 0.01 ? 'paid' : 'unpaid',
       paidAmount: 0,
-      remainingBalance: totalDue,
+      remainingBalance: totalDue <= 0.01 ? 0 : totalDue,
     };
 
     const nextReadings = (
@@ -7231,7 +7237,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                                   const pcGate = canAdminIssueIdentifiersForConsumer(pc, installationRequests);
                                   return (
                                     <button
-                                      key={`new-reg-chip-${pc.id || pc.email || idx}`}
+                                      key={`new-reg-chip-${pc.id || pc.email || 'pending'}-${idx}`}
                                       type="button"
                                       onClick={() => handleOpenConsumerModal(pc, pcGate.allowed ? 'issue_ids' : 'view')}
                                       className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white hover:bg-amber-100 border border-amber-300 text-xs font-bold text-slate-900 transition cursor-pointer"
@@ -7695,7 +7701,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
 
                                 return (
                                   <tr 
-                                    key={`cons-row-${c.id || c.accountNumber || c.email || c.applicationNumber || c.linkedUserId || cIdx}`} 
+                                    key={`cons-row-${c.id || c.accountNumber || c.email || c.applicationNumber || c.linkedUserId || 'cons'}-${cIdx}`} 
                                     onClick={() => handleOpenConsumerModal(c, 'view')}
                                     title="Click row to view complete consumer account details"
                                     className={`transition-colors cursor-pointer ${
@@ -10428,8 +10434,8 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                         ])
                       )
                       .sort((a, b) => {
-                        const aUnpaid = readings.filter(r => r.accountNumber === a.accountNumber && isOfficialBillIssued(r) && r.paymentStatus !== 'paid').length;
-                        const bUnpaid = readings.filter(r => r.accountNumber === b.accountNumber && isOfficialBillIssued(r) && r.paymentStatus !== 'paid').length;
+                        const aUnpaid = readings.filter(r => r.accountNumber === a.accountNumber && isOfficialBillIssued(r) && getCanonicalBillSettlement(r, r.classification || a.consumerType).hasOutstandingBalance).length;
+                        const bUnpaid = readings.filter(r => r.accountNumber === b.accountNumber && isOfficialBillIssued(r) && getCanonicalBillSettlement(r, r.classification || b.consumerType).hasOutstandingBalance).length;
                         return bUnpaid - aUnpaid || compareConsumersCanonical(a, b); // Prioritize unpaid consumers first with deterministic tie-breaker
                       })
                       .map((c, cIdx) => {
@@ -10450,7 +10456,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
 
                         return (
                           <div
-                            key={`pos-cons-${c.id || c.accountNumber || c.email || c.applicationNumber || cIdx}`}
+                            key={`pos-cons-${c.id || c.accountNumber || c.email || c.applicationNumber || 'cons'}-${cIdx}`}
                             onClick={() => {
                               setSelectedPaymentAccount(c);
                               const unpaidList = readings.filter(
@@ -10562,14 +10568,15 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                                 setTimeout(() => {
                                   const latestReads = mockDb.getReadings();
                                   const nowUnpaid = latestReads.filter(
-                                    r => r.accountNumber === selectedPaymentAccount.accountNumber && isOfficialBillIssued(r) && r.paymentStatus !== 'paid'
+                                    r => r.accountNumber === selectedPaymentAccount.accountNumber && isOfficialBillIssued(r) && getCanonicalBillSettlement(r, r.classification || selectedPaymentAccount.consumerType).hasOutstandingBalance
                                   );
                                   setSelectedBillIds(nowUnpaid.map(r => r.id));
-                                  const exactDue = nowUnpaid.reduce(
-                                    (acc, r) => acc + Math.max(0, calculateCostOf(r, r.classification || selectedPaymentAccount.consumerType) - (r.paidAmount || 0)),
-                                    0
+                                  const exactDue = computeAccountOutstandingBalance(
+                                    latestReads,
+                                    selectedPaymentAccount.accountNumber,
+                                    selectedPaymentAccount.consumerType
                                   );
-                                  setPaymentAmountPaid(Math.round(exactDue * 100) / 100);
+                                  setPaymentAmountPaid(exactDue);
                                 }, 60);
                               }}
                               className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl transition shadow-sm shrink-0 cursor-pointer"
@@ -12473,13 +12480,11 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                 const modalReadings = isIssued
                   ? allR.filter(r => r.accountNumber === selectedConsumerModal.accountNumber || (selectedConsumerModal.meterNumber && r.meterNumber === selectedConsumerModal.meterNumber))
                   : [];
-                const modalUnpaid = modalReadings.filter(r => r.paymentStatus !== 'paid');
+                const modalUnpaid = modalReadings.filter(
+                  r => r.status !== 'cancelled' && isOfficialBillIssued(r) && getCanonicalBillSettlement(r, r.classification || selectedConsumerModal.consumerType).hasOutstandingBalance
+                );
                 const computedOutstanding = isIssued
-                  ? modalUnpaid.reduce((acc, b) => {
-                      const total = calculateCostOf(b.consumption, selectedConsumerModal.consumerType);
-                      const paid = b.paidAmount || 0;
-                      return acc + Math.max(0, total - paid);
-                    }, 0)
+                  ? computeAccountOutstandingBalance(modalReadings, selectedConsumerModal.accountNumber, selectedConsumerModal.consumerType)
                   : 0;
 
                 return (
@@ -14214,20 +14219,21 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
         const previewTax = calculateFranchiseTax(previewWaterAmt, previewCfg);
         const previewPenalty = calculateLatePenalty(previewWaterAmt, previewCfg);
         const previewArrears = selectedCons
-          ? Math.round(
-              readings
-                .filter(
-                  r =>
-                    r.id !== createBillModal.sourceReadingId &&
-                    r.accountNumber === selectedCons.accountNumber &&
-                    isOfficialBillIssued(r) &&
-                    r.paymentStatus !== 'paid'
-                )
-                .reduce((s, r) => s + Math.max(0, (r.totalAmount ?? calculateCostOf(r, r.classification)) - (r.paidAmount || 0)), 0) * 100
-            ) / 100
+          ? computeHistoricalArrearsForReading(
+              readings,
+              selectedCons.accountNumber,
+              createBillModal.readingDate,
+              createBillModal.sourceReadingId,
+              cls
+            )
           : 0;
         const previewTotal = Math.round((previewWaterAmt + previewTax + previewArrears) * 100) / 100;
         const previewAfterDue = Math.round((previewTotal + previewPenalty) * 100) / 100;
+        const previewBillingDateLabel = new Date().toLocaleDateString('en-US', {
+          month: 'short',
+          day: 'numeric',
+          year: 'numeric',
+        });
 
         return (
           <Modal
@@ -14262,28 +14268,51 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                       const lastBilled = cReads.find(r => isOfficialBillIssued(r));
                       const p = unbilled ? unbilled.previousReading : lastBilled ? lastBilled.currentReading : 0;
                       const c = unbilled ? unbilled.currentReading : p;
-                      setCreateBillModal(prev => ({
-                        ...prev,
-                        accountNumber: nextAcc,
-                        sourceReadingId: unbilled?.id || '',
-                        billingPeriod: unbilled?.billingPeriod || prev.billingPeriod,
-                        readingDate: unbilled?.readingDate || prev.readingDate,
-                        dueDate: unbilled?.dueDate || computeDefaultDueDate(unbilled?.readingDate || prev.readingDate),
-                        previousReading: formatOdometerReading(p),
-                        currentReading: formatOdometerReading(c),
-                      }));
+                      setCreateBillModal(prev => {
+                        const nextRDate = unbilled?.readingDate || prev.readingDate;
+                        const nextDue = unbilled?.dueDate || computeDefaultDueDate(nextRDate);
+                        return {
+                          ...prev,
+                          accountNumber: nextAcc,
+                          sourceReadingId: unbilled?.id || '',
+                          billingPeriod:
+                            unbilled?.billingPeriod || deriveBillingPeriodFromSchedule(nextRDate, nextDue),
+                          readingDate: nextRDate,
+                          dueDate: nextDue,
+                          previousReading: formatOdometerReading(p),
+                          currentReading: formatOdometerReading(c),
+                        };
+                      });
                     }}
                     className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm font-semibold text-white focus:outline-none focus:border-blue-500 cursor-pointer"
                   >
-                    {activeConsumers.map(c => (
-                      <option key={`bill-opt-${c.accountNumber}`} value={c.accountNumber}>
+                    {activeConsumers.map((c, idx) => (
+                      <option key={`bill-opt-${c.accountNumber || c.id || 'cons'}-${idx}`} value={c.accountNumber}>
                         #{c.accountNumber} — {c.name} ({c.consumerType || 'Residential'} · Meter #{c.meterNumber || 'N/A'})
                       </option>
                     ))}
                   </select>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div>
+                    <label className="block font-semibold text-slate-300 text-xs mb-1.5">Reading Date</label>
+                    <input
+                      type="date"
+                      value={createBillModal.readingDate}
+                      onChange={e => {
+                        const nextReadDate = e.target.value;
+                        const nextDueDate = computeDefaultDueDate(nextReadDate);
+                        setCreateBillModal(prev => ({
+                          ...prev,
+                          readingDate: nextReadDate,
+                          dueDate: nextDueDate,
+                          billingPeriod: deriveBillingPeriodFromSchedule(nextReadDate, nextDueDate),
+                        }));
+                      }}
+                      className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm font-semibold text-white focus:outline-none focus:border-blue-500 font-mono tabular-nums"
+                    />
+                  </div>
                   <div>
                     <label className="block font-semibold text-slate-300 text-xs mb-1.5">Billing Period</label>
                     <input
@@ -14295,21 +14324,6 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                     />
                   </div>
                   <div>
-                    <label className="block font-semibold text-slate-300 text-xs mb-1.5">Reading Date</label>
-                    <input
-                      type="date"
-                      value={createBillModal.readingDate}
-                      onChange={e =>
-                        setCreateBillModal(prev => ({
-                          ...prev,
-                          readingDate: e.target.value,
-                          dueDate: computeDefaultDueDate(e.target.value),
-                        }))
-                      }
-                      className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm font-semibold text-white focus:outline-none focus:border-blue-500 font-mono tabular-nums"
-                    />
-                  </div>
-                  <div>
                     <label className="block font-semibold text-slate-300 text-xs mb-1.5">Due Date</label>
                     <input
                       type="text"
@@ -14318,6 +14332,12 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                       placeholder="e.g. November 11, 2026"
                       className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm font-semibold text-white focus:outline-none focus:border-blue-500"
                     />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-300 text-xs mb-1.5">Billing Date (Issued)</label>
+                    <div className="w-full bg-slate-900/70 border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm font-semibold text-slate-300 font-mono tabular-nums">
+                      {previewBillingDateLabel}
+                    </div>
                   </div>
                 </div>
 
@@ -15034,7 +15054,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
         stats={{
           totalConsumers: consumers.length,
           activeReaders: readers.length,
-          unbilledReadings: readings.filter(r => r.paymentStatus !== 'paid').length
+          unbilledReadings: readings.filter(r => r.status !== 'cancelled' && !getCanonicalBillSettlement(r, r.classification).isCleared).length
         }}
         isOpen={isAdminBaymaxChatOpen}
         onOpenChange={setIsAdminBaymaxChatOpen}

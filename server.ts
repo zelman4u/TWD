@@ -3558,14 +3558,15 @@ app.post(["/api/readings", "/api/sync/push", "/api/readings/submit", "/api/readi
         }
       : { latitude: 8.5372, longitude: 124.7523 };
 
-  const defaultPeriod = new Date().toLocaleDateString("en-US", { month: "long", year: "numeric" });
+  const resolvedReadingDate = readingDate || new Date().toISOString().split("T")[0];
+  const defaultPeriod = deriveBillingPeriodFromScheduleServer(resolvedReadingDate, req.body?.dueDate);
   const submission: MobileReadingSubmission = {
     id: finalId,
     accountNumber: resolvedAcc,
     consumerName: matchedConsumer ? matchedConsumer.name : (req.body.consumerName || "Consumer Account"),
     meterNumber: resolvedMeter,
     billingPeriod: billingPeriod || defaultPeriod,
-    readingDate: readingDate || new Date().toISOString().split("T")[0],
+    readingDate: resolvedReadingDate,
     previousReading: prev,
     presentReading: curr,
     currentReading: curr,
@@ -3644,7 +3645,8 @@ app.post(["/api/readings/batch", "/api/sync/batch", "/api/readings/bulk"], (req,
   const processed: MobileReadingSubmission[] = [];
   const runningBaselineByAccount = new Map<string, number>();
 
-  for (const item of readingsList) {
+  for (let batchIdx = 0; batchIdx < readingsList.length; batchIdx++) {
+    const item = readingsList[batchIdx];
     const cleanAcc = String(item.accountNumber || "").replace(/^#/, "").trim().toUpperCase();
     const cleanMeter = String(item.meterNumber || item.meterSerialNumber || "").trim().toUpperCase();
     const matchedConsumer = syncedConsumers.find(
@@ -3678,7 +3680,7 @@ app.post(["/api/readings/batch", "/api/sync/batch", "/api/readings/bulk"], (req,
       (pendingMobileReadings.some(r => r.id === finalId && r.status === "approved") ||
         reconciledBillingRecords.has(finalId));
     if (!finalId || existingApproved) {
-      finalId = `READ-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
+      finalId = `READ-${Date.now()}-${batchIdx}-${Math.floor(1000 + Math.random() * 9000)}`;
     }
 
     const rawCoords = item.coordinates || item.gpsCoordinates || item.gps;
@@ -3690,14 +3692,15 @@ app.post(["/api/readings/batch", "/api/sync/batch", "/api/readings/bulk"], (req,
           }
         : { latitude: 8.5372, longitude: 124.7523 };
 
-    const defaultPeriod = new Date().toLocaleDateString("en-US", { month: "long", year: "numeric" });
+    const resolvedReadingDate = item.readingDate || new Date().toISOString().split("T")[0];
+    const defaultPeriod = deriveBillingPeriodFromScheduleServer(resolvedReadingDate, item.dueDate);
     const submission: MobileReadingSubmission = {
       id: finalId,
       accountNumber: resolvedAcc,
       consumerName: item.consumerName || (matchedConsumer ? matchedConsumer.name : "Consumer"),
       meterNumber: resolvedMeter,
       billingPeriod: item.billingPeriod || defaultPeriod,
-      readingDate: item.readingDate || new Date().toISOString().split("T")[0],
+      readingDate: resolvedReadingDate,
       previousReading: prev,
       presentReading: curr,
       currentReading: curr,
@@ -3893,9 +3896,195 @@ const BILLINGS_SYNC_FILE = path.join(process.cwd(), ".twd-billings-sync.json");
 const TMP_BILLINGS_SYNC_FILE = path.join(TMP_RUNTIME_DIR, "twd-billings-sync.json");
 const reconciledBillingRecords = new Map<string, any>();
 
+function parseCalendarDateServer(value?: string | null): Date | null {
+  if (!value) return null;
+  const trimmed = String(value).trim();
+  if (!trimmed) return null;
+  const isoMatch = /^(\d{4})-(\d{2})-(\d{2})/.exec(trimmed);
+  if (isoMatch) {
+    const d = new Date(Number(isoMatch[1]), Number(isoMatch[2]) - 1, Number(isoMatch[3]));
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+  const parsed = new Date(trimmed);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+function deriveBillingPeriodFromScheduleServer(readingDate?: string | null, dueDate?: string | null): string {
+  const parsedDue = parseCalendarDateServer(dueDate);
+  if (parsedDue) {
+    return parsedDue.toLocaleDateString("en-US", { month: "long", year: "numeric" });
+  }
+  const parsedRead = parseCalendarDateServer(readingDate);
+  if (parsedRead) {
+    const cycleDue = new Date(parsedRead.getTime());
+    cycleDue.setDate(cycleDue.getDate() + 15);
+    return cycleDue.toLocaleDateString("en-US", { month: "long", year: "numeric" });
+  }
+  return new Date().toLocaleDateString("en-US", { month: "long", year: "numeric" });
+}
+
+function repairMismatchedBillingPeriodServer(
+  billingPeriod?: string | null,
+  readingDate?: string | null,
+  dueDate?: string | null
+): string | undefined {
+  const trimmedPeriod = String(billingPeriod || "").trim();
+  const parsedDue = parseCalendarDateServer(dueDate);
+  if (!parsedDue) return trimmedPeriod || undefined;
+  const dueMonthLabel = parsedDue.toLocaleDateString("en-US", { month: "long", year: "numeric" });
+  if (!trimmedPeriod) return dueMonthLabel;
+  const parsedRead = parseCalendarDateServer(readingDate);
+  const readMonthLabel = parsedRead
+    ? parsedRead.toLocaleDateString("en-US", { month: "long", year: "numeric" })
+    : "";
+  const periodMatchesDue = trimmedPeriod.toLowerCase() === dueMonthLabel.toLowerCase();
+  const periodMatchesRead = Boolean(readMonthLabel && trimmedPeriod.toLowerCase() === readMonthLabel.toLowerCase());
+  if (!periodMatchesDue && !periodMatchesRead) {
+    return dueMonthLabel;
+  }
+  return trimmedPeriod;
+}
+
+function parseBillDueCutoffMsServer(bill: any): { dueDateObj: Date; dueCutoffMs: number } | null {
+  if (!bill) return null;
+  let dueDateObj = parseCalendarDateServer(bill.dueDate);
+  if (!dueDateObj) {
+    const readObj = parseCalendarDateServer(bill.readingDate);
+    if (!readObj) return null;
+    dueDateObj = new Date(readObj.getTime());
+    dueDateObj.setDate(dueDateObj.getDate() + 15);
+  }
+  const endOfDay = new Date(
+    dueDateObj.getFullYear(),
+    dueDateObj.getMonth(),
+    dueDateObj.getDate(),
+    23,
+    59,
+    59,
+    999
+  );
+  return { dueDateObj, dueCutoffMs: endOfDay.getTime() };
+}
+
+function getCanonicalBillSettlementServer(
+  bill: any,
+  fallbackClassification: string = "Residential",
+  referenceNowMs: number = Date.now()
+) {
+  if (!bill || bill.status === "cancelled") {
+    return {
+      grossTotal: 0,
+      basicCharge: 0,
+      franchiseTax: 0,
+      arrears: 0,
+      paidAmount: 0,
+      remainingBalance: 0,
+      isCleared: false,
+      isPartial: false,
+      isUnpaid: false,
+      isZeroBalance: true,
+      hasOutstandingBalance: false,
+      isOverdue: false,
+      daysOverdue: 0,
+      qualifiesAsUnpaidCycle: false,
+      qualifiesAsOverdueCycle: false,
+    };
+  }
+  const isComm = String(bill.classification || fallbackClassification || "").toLowerCase().includes("comm");
+  const ratePerM3 = isComm ? 25.0 : 10.0;
+  const usage = Math.max(0, Number(bill.consumption || 0));
+  const basicCharge =
+    typeof bill.billAmount === "number" && bill.billAmount >= 0
+      ? Math.round(bill.billAmount * 100) / 100
+      : usage <= 0
+        ? 0
+        : Math.round(usage * ratePerM3 * 100) / 100;
+  const franchiseTax =
+    typeof bill.franchiseTax === "number" && bill.franchiseTax >= 0
+      ? Math.round(bill.franchiseTax * 100) / 100
+      : Math.round(basicCharge * 0.02 * 100) / 100;
+  const arrears = Math.max(0, Math.round(Number(bill.arrears || 0) * 100) / 100);
+  const canonicalTotal = Math.round((basicCharge + franchiseTax + arrears) * 100) / 100;
+  const storedTotal = typeof bill.totalAmount === "number" ? Math.round(bill.totalAmount * 100) / 100 : 0;
+  const grossTotal =
+    storedTotal > 0 && !(franchiseTax > 0 && Math.abs(storedTotal - basicCharge) < 0.015)
+      ? storedTotal
+      : canonicalTotal;
+  const rawPaid = Math.max(0, Math.round(Number(bill.paidAmount || 0) * 100) / 100);
+  const isZeroBalance = grossTotal <= 0.01;
+  const isCleared = bill.paymentStatus === "paid" || isZeroBalance || grossTotal - rawPaid <= 0.01;
+  const paidAmount = isCleared ? (isZeroBalance ? rawPaid : Math.max(grossTotal, rawPaid)) : rawPaid;
+  const remainingBalance = isCleared ? 0 : Math.max(0, Math.round((grossTotal - paidAmount) * 100) / 100);
+  const hasOutstandingBalance = !isCleared && remainingBalance > 0.01;
+  const isPartial = hasOutstandingBalance && (paidAmount > 0 || bill.paymentStatus === "partial");
+  const isUnpaid = hasOutstandingBalance && !isPartial;
+  const isIssued = Boolean(
+    bill.status !== "pending" &&
+      bill.status !== "flagged_abnormal" &&
+      (bill.isBillingIssued ||
+        bill.billingIssuedAt ||
+        bill.invoiceNumber ||
+        bill.paymentStatus === "paid" ||
+        bill.paymentStatus === "partial" ||
+        rawPaid > 0 ||
+        Boolean(bill.orNumber) ||
+        (bill.status === "verified" && typeof bill.billAmount === "number" && Boolean(bill.dueDate)))
+  );
+  const dueInfo = parseBillDueCutoffMsServer(bill);
+  const isOverdue = Boolean(isIssued && hasOutstandingBalance && dueInfo && referenceNowMs > dueInfo.dueCutoffMs);
+  const daysOverdue =
+    isOverdue && dueInfo
+      ? Math.max(1, Math.floor((referenceNowMs - dueInfo.dueCutoffMs) / (1000 * 60 * 60 * 24)) + 1)
+      : 0;
+  return {
+    grossTotal,
+    basicCharge,
+    franchiseTax,
+    arrears,
+    paidAmount,
+    remainingBalance,
+    isCleared,
+    isPartial,
+    isUnpaid,
+    isZeroBalance,
+    hasOutstandingBalance,
+    isOverdue,
+    daysOverdue,
+    qualifiesAsUnpaidCycle: Boolean(isIssued && isUnpaid && hasOutstandingBalance),
+    qualifiesAsOverdueCycle: Boolean(isOverdue && isUnpaid && hasOutstandingBalance),
+  };
+}
+
+function computeAccountOutstandingBalanceServer(accountIssuedBills: any[], fallbackClassification: string = "Residential"): number {
+  const validBills = (Array.isArray(accountIssuedBills) ? accountIssuedBills : []).filter(
+    (b) => b && b.status !== "cancelled"
+  );
+  if (validBills.length === 0) return 0;
+  const chronological = [...validBills].sort(
+    (a, b) =>
+      new Date(a.readingDate || a.billingIssuedAt || 0).getTime() -
+      new Date(b.readingDate || b.billingIssuedAt || 0).getTime()
+  );
+  const latest = chronological[chronological.length - 1];
+  const latestSettlement = getCanonicalBillSettlementServer(latest, latest.classification || fallbackClassification);
+  if (latest.arrears !== undefined && Number(latest.arrears) > 0) {
+    return latestSettlement.isCleared ? 0 : latestSettlement.remainingBalance;
+  }
+  let totalUnsettled = 0;
+  for (const b of chronological) {
+    const st = getCanonicalBillSettlementServer(b, b.classification || fallbackClassification);
+    if (st.isCleared || !st.hasOutstandingBalance) continue;
+    const cycleCharge = Math.round((st.basicCharge + st.franchiseTax) * 100) / 100;
+    const cycleRem = Math.max(0, Math.round((cycleCharge - st.paidAmount) * 100) / 100);
+    totalUnsettled += cycleRem;
+  }
+  return Math.round(totalUnsettled * 100) / 100;
+}
+
 function normalizeBillingRecordToOfficialBaselineServer(r: any): any {
   if (!r || typeof r !== "object") return r;
-  const paidAmt = Math.max(0, Number(r.paidAmount || 0));
+  const paidAmt = Math.max(0, Math.round(Number(r.paidAmount || 0) * 100) / 100);
+  const repairedPeriod = repairMismatchedBillingPeriodServer(r.billingPeriod, r.readingDate, r.dueDate);
   const isLockedBill = Boolean(
     r.tariffBaselineSchema === "twd_per_m3_v2" ||
     r.paymentStatus === "paid" ||
@@ -3926,20 +4115,26 @@ function normalizeBillingRecordToOfficialBaselineServer(r: any): any {
         ? Math.round(r.penaltyAmount * 100) / 100
         : Math.round(basicLocked * 0.10 * 100) / 100;
     const afterDueLocked = Math.round((healedTotal + lPenLocked) * 100) / 100;
-    const isCleared = r.paymentStatus === "paid" || (healedTotal > 0 && paidAmt >= healedTotal - 0.009);
+    const isZeroBalance = healedTotal <= 0.01;
+    const isCleared = r.paymentStatus === "paid" || isZeroBalance || healedTotal - paidAmt <= 0.01;
     const isPart = !isCleared && (r.paymentStatus === "partial" || paidAmt > 0);
     const remLocked = isCleared ? 0 : Math.max(0, Math.round((healedTotal - paidAmt) * 100) / 100);
+    const nextPaid = isCleared ? (isZeroBalance ? paidAmt : Math.max(healedTotal, paidAmt)) : paidAmt;
+    const nextStatus = isCleared ? "paid" : isPart ? "partial" : (r.paymentStatus || "unpaid");
+    const nextDisc = isCleared ? false : r.isDisconnectionNoticeIssued;
     return {
       ...r,
+      ...(repairedPeriod ? { billingPeriod: repairedPeriod } : {}),
       billAmount: basicLocked,
       franchiseTax: fTaxLocked,
       arrears: arrLocked,
       penaltyAmount: lPenLocked,
       totalAmount: healedTotal,
       amountAfterDueDate: afterDueLocked,
-      paymentStatus: isCleared ? "paid" : isPart ? "partial" : (r.paymentStatus || "unpaid"),
-      paidAmount: isCleared ? Math.max(healedTotal, paidAmt) : paidAmt,
+      paymentStatus: nextStatus,
+      paidAmount: nextPaid,
       remainingBalance: remLocked,
+      ...(isCleared ? { isDisconnectionNoticeIssued: nextDisc } : {}),
       tariffBaselineSchema: "twd_per_m3_v2",
     };
   }
@@ -3961,15 +4156,25 @@ function normalizeBillingRecordToOfficialBaselineServer(r: any): any {
   const arr = Math.max(0, Number(r.arrears || 0));
   const totalDue = Math.round((basic + fTax + arr) * 100) / 100;
   const afterDue = Math.round((totalDue + lPen) * 100) / 100;
-  const remBal = Math.max(0, Math.round((totalDue - paidAmt) * 100) / 100);
+  const isZeroUnmigrated = totalDue <= 0.01;
+  const isClearedUnmigrated = r.paymentStatus === "paid" || isZeroUnmigrated || totalDue - paidAmt <= 0.01;
+  const remBal = isClearedUnmigrated ? 0 : Math.max(0, Math.round((totalDue - paidAmt) * 100) / 100);
+  const nextPayStatus = isClearedUnmigrated
+    ? "paid"
+    : paidAmt > 0 || r.paymentStatus === "partial"
+      ? "partial"
+      : r.paymentStatus || "unpaid";
 
   return {
     ...r,
+    ...(repairedPeriod ? { billingPeriod: repairedPeriod } : {}),
     billAmount: basic,
     franchiseTax: fTax,
     penaltyAmount: lPen,
     totalAmount: totalDue,
     amountAfterDueDate: afterDue,
+    paymentStatus: nextPayStatus,
+    ...(isClearedUnmigrated ? { isDisconnectionNoticeIssued: false } : {}),
     remainingBalance: remBal,
     tariffBaselineSchema: "twd_per_m3_v2",
   };
@@ -4073,10 +4278,12 @@ function mergeBillingRecordServer(prev: any, incoming: any): any {
     candidateTotal > 0 && !(effFranchiseTax > 0 && Math.abs(candidateTotal - effBillAmt) < 0.009)
       ? Math.round(candidateTotal * 100) / 100
       : canonicalGross;
+  const isZeroMerged = effTotalAmt <= 0.01;
   const isPaid =
     prev.paymentStatus === "paid" ||
     incoming.paymentStatus === "paid" ||
-    (effTotalAmt > 0 && maxPaid >= effTotalAmt - 0.009);
+    isZeroMerged ||
+    effTotalAmt - maxPaid <= 0.01;
   const isPartial = !isPaid && (prev.paymentStatus === "partial" || incoming.paymentStatus === "partial" || maxPaid > 0);
 
   const rawCurr = billedSrc.currentReading ?? billedSrc.presentReading ?? altSrc.currentReading ?? altSrc.presentReading ?? 0;
@@ -4108,10 +4315,11 @@ function mergeBillingRecordServer(prev: any, incoming: any): any {
           ? "verified"
           : (incoming.status || prev.status),
     paymentStatus: isPaid ? "paid" : isPartial ? "partial" : (incoming.paymentStatus || prev.paymentStatus || "unpaid"),
-    paidAmount: isPaid ? Math.max(effTotalAmt, maxPaid) : maxPaid > 0 ? maxPaid : (prev.paidAmount ?? incoming.paidAmount ?? 0),
+    paidAmount: isPaid ? (isZeroMerged ? maxPaid : Math.max(effTotalAmt, maxPaid)) : maxPaid > 0 ? maxPaid : (prev.paidAmount ?? incoming.paidAmount ?? 0),
     remainingBalance: isPaid
       ? 0
       : Math.max(0, Math.round((effTotalAmt - maxPaid) * 100) / 100),
+    ...(isPaid ? { isDisconnectionNoticeIssued: false } : {}),
     orNumber: incoming.orNumber || prev.orNumber,
     paymentReference: incoming.paymentReference || prev.paymentReference || incoming.orNumber || prev.orNumber,
     paymentDate: incoming.paymentDate || prev.paymentDate,
@@ -4208,15 +4416,10 @@ app.post("/api/billings/reconcile", (req, res) => {
         return Boolean(b.isBillingIssued || b.billingIssuedAt || b.invoiceNumber || b.paymentStatus === "paid" || b.paymentStatus === "partial");
       });
       if (accountIssuedBills.length > 0) {
-        const sumRemaining = Math.round(
-          accountIssuedBills.reduce((sum, b) => {
-            if (b.paymentStatus === "paid") return sum;
-            const gross = Number(b.totalAmount ?? b.billAmount ?? 0);
-            const paid = Number(b.paidAmount || 0);
-            const rem = typeof b.remainingBalance === "number" ? b.remainingBalance : Math.max(0, gross - paid);
-            return sum + Math.max(0, rem);
-          }, 0) * 100
-        ) / 100;
+        const sumRemaining = computeAccountOutstandingBalanceServer(
+          accountIssuedBills,
+          targetConsumer.consumerType || "Residential"
+        );
         if (Math.abs(Number(targetConsumer.outstandingBalance || 0) - sumRemaining) > 0.009) {
           targetConsumer.outstandingBalance = sumRemaining;
           storeChanged = true;
@@ -6464,51 +6667,45 @@ function reconcileConsumerDisconnectionStateServer(
   const now = Date.now();
   let changed = false;
 
-  // Compute unpaid bills & canonical remaining balance when bills are available on server
-  const unpaidBills = accountIssuedBills.filter((b) => {
-    if (b.paymentStatus === "paid") return false;
-    const gross = Number(b.totalAmount ?? b.billAmount ?? 0);
-    const paid = Number(b.paidAmount || 0);
-    const rem = typeof b.remainingBalance === "number" ? b.remainingBalance : Math.max(0, gross - paid);
-    return rem > 0.5;
-  });
+  // Canonical settlement across every issued bill (zero-balance <= ₱0.01 bills never count as unpaid or overdue)
+  const unpaidBills: any[] = [];
+  const overdueBills: any[] = [];
+  let maxDaysOverdue = 0;
+  let overdueCycles = 0;
+  let hasPartialPayment = false;
 
-  const totalOverdueAmount = Math.round(
-    unpaidBills.reduce((sum, b) => {
-      const gross = Number(b.totalAmount ?? b.billAmount ?? 0);
-      const paid = Number(b.paidAmount || 0);
-      const rem = typeof b.remainingBalance === "number" ? b.remainingBalance : Math.max(0, gross - paid);
-      return sum + Math.max(0, rem);
-    }, 0) * 100
-  ) / 100;
+  for (const b of accountIssuedBills) {
+    const st = getCanonicalBillSettlementServer(b, consumer.consumerType || "Residential", now);
+    if (!st.hasOutstandingBalance) {
+      if (b.isDisconnectionNoticeIssued === true) {
+        b.isDisconnectionNoticeIssued = false;
+      }
+      continue;
+    }
+    unpaidBills.push(b);
+    if (st.isPartial) {
+      hasPartialPayment = true;
+    }
+    if (st.isOverdue) {
+      overdueBills.push(b);
+      if (st.qualifiesAsOverdueCycle) {
+        overdueCycles += 1;
+      }
+      if (st.daysOverdue > maxDaysOverdue) {
+        maxDaysOverdue = st.daysOverdue;
+      }
+    }
+  }
+
+  const totalOverdueAmount =
+    accountIssuedBills.length > 0
+      ? computeAccountOutstandingBalanceServer(accountIssuedBills, consumer.consumerType || "Residential")
+      : Math.max(0, Number(consumer.outstandingBalance || 0));
 
   if (accountIssuedBills.length > 0 && Math.abs(Number(consumer.outstandingBalance || 0) - totalOverdueAmount) > 0.009) {
     consumer.outstandingBalance = totalOverdueAmount;
     changed = true;
   }
-
-  let maxDaysOverdue = 0;
-  unpaidBills.forEach((bill) => {
-    let dueObj: Date | null = null;
-    if (bill.dueDate) {
-      const d = new Date(bill.dueDate);
-      if (!isNaN(d.getTime())) dueObj = d;
-    } else if (bill.readingDate) {
-      const d = new Date(bill.readingDate);
-      if (!isNaN(d.getTime())) {
-        d.setDate(d.getDate() + 15);
-        dueObj = d;
-      }
-    }
-    if (dueObj) {
-      const diffDays = Math.max(0, Math.floor((now - dueObj.getTime()) / (1000 * 60 * 60 * 24)));
-      if (diffDays > maxDaysOverdue) maxDaysOverdue = diffDays;
-    }
-  });
-
-  const hasPartialPayment = unpaidBills.some((b) => b.paymentStatus === "partial" || Number(b.paidAmount || 0) > 0);
-  const fullyUnpaidBills = unpaidBills.filter((b) => b.paymentStatus !== "partial" && Number(b.paidAmount || 0) <= 0);
-  const unpaidCycles = fullyUnpaidBills.length;
 
   const isExtensionActive = Boolean(
     consumer.extensionStatus === "approved" &&
@@ -6517,19 +6714,17 @@ function reconcileConsumerDisconnectionStateServer(
       new Date(consumer.extensionGrantedUntil).getTime() >= new Date().setHours(0, 0, 0, 0)
   );
 
-  // Never flag zero-balance or < 2-cycle accounts as Disconnection Notice!
+  // Never flag zero-balance, non-overdue, or < 2 genuinely overdue cycles as Disconnection Notice!
   let isExceeded = false;
   if (accountIssuedBills.length > 0) {
     isExceeded =
       totalOverdueAmount > 0.5 &&
       !hasPartialPayment &&
-      (unpaidCycles >= 2 ||
-        unpaidBills.some((b) => b.isDisconnectionNoticeIssued === true) ||
-        (maxDaysOverdue >= 60 && unpaidBills.length >= 2));
+      overdueBills.length > 0 &&
+      (overdueCycles >= 2 ||
+        overdueBills.some((b) => b.isDisconnectionNoticeIssued === true) ||
+        (maxDaysOverdue >= 60 && overdueBills.length >= 2));
   } else {
-    // No issued bills synced to server yet:
-    // If balance is <= 0.50, account CANNOT legitimately be in Disconnection Notice.
-    // If balance > 0.50 and already flagged, preserve status until billing records sync.
     const recordedBal = Number(consumer.outstandingBalance || 0);
     isExceeded = recordedBal > 0.5 && ((consumer.status as string) === "Disconnection Notice" || (consumer.status as string) === "disconnection_notice");
   }
@@ -6545,13 +6740,19 @@ function reconcileConsumerDisconnectionStateServer(
       consumer.statusUpdatedAt = nowIso;
       consumer.disconnectionNoticeDate = consumer.disconnectionNoticeDate || nowIso;
       consumer.gracePeriodOverdueDays = maxDaysOverdue;
-      consumer.unpaidCyclesCount = unpaidCycles;
-      consumer.blockReason = `Exceeded 2-month payment grace period (${maxDaysOverdue} days overdue, ${unpaidCycles} unpaid cycles). Disconnection Notice issued.`;
-      return { changed: true, daysOverdue: maxDaysOverdue, unpaidCycles, totalOverdueAmount, transition: "updated_to_disconnection" };
+      consumer.unpaidCyclesCount = overdueCycles;
+      consumer.blockReason = `Exceeded 2-month payment grace period (${maxDaysOverdue} days overdue, ${overdueCycles} overdue cycles). Disconnection Notice issued.`;
+      return { changed: true, daysOverdue: maxDaysOverdue, unpaidCycles: overdueCycles, totalOverdueAmount, transition: "updated_to_disconnection" };
     }
-    return { changed, daysOverdue: maxDaysOverdue, unpaidCycles, totalOverdueAmount };
+    return { changed, daysOverdue: maxDaysOverdue, unpaidCycles: overdueCycles, totalOverdueAmount };
   } else {
-    // Balance is zero/settled, partial payment halted notice, or fewer than 2 cycles overdue
+    // Clear stale bill-level disconnection flags if account does not exceed threshold
+    accountIssuedBills.forEach((b) => {
+      if (b.isDisconnectionNoticeIssued === true) {
+        b.isDisconnectionNoticeIssued = false;
+      }
+    });
+    // Balance is zero/settled, partial payment halted notice, or fewer than 2 overdue cycles
     if (isCurrentlyNotice) {
       consumer.status = "active";
       consumer.statusUpdatedAt = new Date().toISOString();
@@ -6560,9 +6761,9 @@ function reconcileConsumerDisconnectionStateServer(
       consumer.blockReason = undefined;
       consumer.gracePeriodOverdueDays = 0;
       consumer.unpaidCyclesCount = 0;
-      return { changed: true, daysOverdue: maxDaysOverdue, unpaidCycles, totalOverdueAmount, transition: "restored_to_active" };
+      return { changed: true, daysOverdue: maxDaysOverdue, unpaidCycles: overdueCycles, totalOverdueAmount, transition: "restored_to_active" };
     }
-    return { changed, daysOverdue: maxDaysOverdue, unpaidCycles, totalOverdueAmount };
+    return { changed, daysOverdue: maxDaysOverdue, unpaidCycles: overdueCycles, totalOverdueAmount };
   }
 }
 
@@ -9559,10 +9760,11 @@ async function setupServer() {
     process.env.npm_lifecycle_event === "dev";
 
   const isProduction =
-    process.env.NODE_ENV === "production" ||
-    IS_CLOUD_RUN ||
-    isStartScript ||
-    (!isDevExplicit && hasBuiltDist);
+    !isDevExplicit &&
+    (process.env.NODE_ENV === "production" ||
+      IS_CLOUD_RUN ||
+      isStartScript ||
+      hasBuiltDist);
 
   if (!isProduction) {
     try {
@@ -9572,6 +9774,7 @@ async function setupServer() {
         server: {
           middlewareMode: true,
           hmr: false,
+          allowedHosts: true,
         },
         appType: "spa",
       });

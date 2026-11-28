@@ -525,7 +525,7 @@ export const RecordsArchiveView: React.FC<RecordsArchiveViewProps> = ({
                       const isPending = !c.accountNumber || c.accountNumber.trim() === '' || c.accountNumber.toUpperCase().startsWith('PENDING') || c.accountNumber.toUpperCase() === 'PENDING ADMIN ISSUANCE' || isPendingConsumerStatus(c.status);
                       return (
                       <tr
-                        key={`rec-cons-${c.id || c.accountNumber || c.email || c.applicationNumber || cIdx}`}
+                        key={`rec-cons-${c.id || c.accountNumber || c.email || c.applicationNumber || 'cons'}-${cIdx}`}
                         onClick={() => setSelectedArchiveRecord({ type: 'consumer', data: c })}
                         title="Click row to open complete consumer archive record"
                         className={`transition cursor-pointer ${isPending ? 'bg-amber-950/20 hover:bg-amber-950/40' : 'hover:bg-slate-800/70'}`}
@@ -1648,7 +1648,7 @@ export const RecordsArchiveView: React.FC<RecordsArchiveViewProps> = ({
                             </thead>
                             <tbody className={`divide-y ${archivePrintTheme === 'dark' ? 'divide-slate-800 text-slate-200' : 'divide-slate-300 text-slate-900'}`}>
                               {filteredConsumers.map((c, idx) => (
-                                <tr key={`pr-c-${c.id || idx}`}>
+                                <tr key={`pr-c-${c.id || c.accountNumber || 'cons'}-${idx}`}>
                                   <td className="px-2.5 py-1.5 font-mono font-bold border border-slate-700">{c.accountNumber || 'PENDING ID'}</td>
                                   <td className="px-2.5 py-1.5 font-bold border border-slate-700">{c.name}</td>
                                   <td className="px-2.5 py-1.5 border border-slate-700">{c.address}</td>

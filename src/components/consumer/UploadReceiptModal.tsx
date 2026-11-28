@@ -101,7 +101,9 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
     ? allReadings 
     : (reading ? [reading] : mockDb.getReadings().filter(r => r.accountNumber === consumerRecord.accountNumber));
 
-  const unpaidReadings = safeAllReadings.filter(r => r && r.paymentStatus !== 'paid');
+  const unpaidReadings = safeAllReadings.filter(
+    r => r && r.status !== 'cancelled' && getCanonicalBillSettlement(r, consumerRecord.consumerType).hasOutstandingBalance
+  );
   const targetReading = reading || (unpaidReadings.length > 0 ? unpaidReadings[0] : null);
 
   const [selectedReadingId, setSelectedReadingId] = useState<string>(targetReading?.id || '');

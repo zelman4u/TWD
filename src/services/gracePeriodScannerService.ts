@@ -6,7 +6,10 @@
 import { mockDb } from '../mockDb';
 import { apiClient } from './apiClient';
 import { pushIssuedConsumerToFirestore } from './firebaseDb';
-import { isOfficialBillIssued, getCanonicalBillSettlement } from '../utils/tariffCalculator';
+import {
+  isOfficialBillIssued,
+  evaluateCanonicalAccountDelinquency,
+} from '../utils/tariffCalculator';
 import { Consumer, MeterReading, AuditLog } from '../types';
 
 export interface GracePeriodEvaluation {
@@ -16,6 +19,7 @@ export interface GracePeriodEvaluation {
   totalOverdueAmount: number;
   oldestDueDate: string | null;
   unpaidBills: MeterReading[];
+  overdueBills?: MeterReading[];
 }
 
 export interface AccountScanItem {
@@ -67,103 +71,25 @@ export function evaluateAccountGracePeriod(
       unpaidCycles: 0,
       totalOverdueAmount: 0,
       oldestDueDate: null,
-      unpaidBills: []
+      unpaidBills: [],
+      overdueBills: [],
     };
   }
 
-  const normConsumerAcc = String(consumer.accountNumber || '').replace(/^#/, '').trim().toUpperCase();
-
-  // Find all official issued bills for this account
-  const consumerBills = allReadings.filter(r => {
-    if (!r || !isOfficialBillIssued(r)) return false;
-    const rAcc = String(r.accountNumber || '').replace(/^#/, '').trim().toUpperCase();
-    if (rAcc && normConsumerAcc) return rAcc === normConsumerAcc;
-    return Boolean(!rAcc && r.consumerName && consumer.name && r.consumerName.toLowerCase() === consumer.name.toLowerCase());
-  });
-
-  // Filter for genuine unpaid balances using canonical settlement
-  const unpaidBills = consumerBills.filter(r => {
-    const settlement = getCanonicalBillSettlement(r, r.classification || consumer.consumerType);
-    return !settlement.isPaid && settlement.remainingBalance > 0.5;
-  });
-
-  if (unpaidBills.length === 0) {
-    return {
-      isExceeded: false,
-      maxDaysOverdue: 0,
-      unpaidCycles: 0,
-      totalOverdueAmount: 0,
-      oldestDueDate: null,
-      unpaidBills: []
-    };
-  }
-
-  const now = Date.now();
-  let maxDaysOverdue = 0;
-  let totalOverdueAmount = 0;
-  let oldestDueDate: string | null = null;
-  let oldestTime = Infinity;
-
-  unpaidBills.forEach(bill => {
-    let dueDateObj: Date | null = null;
-    if (bill.dueDate) {
-      const parsed = new Date(bill.dueDate);
-      if (!isNaN(parsed.getTime())) dueDateObj = parsed;
-    } else if (bill.readingDate) {
-      const parsed = new Date(bill.readingDate);
-      if (!isNaN(parsed.getTime())) {
-        parsed.setDate(parsed.getDate() + 15);
-        dueDateObj = parsed;
-      }
-    }
-
-    if (dueDateObj) {
-      const dueTime = dueDateObj.getTime();
-      if (dueTime < oldestTime) {
-        oldestTime = dueTime;
-        oldestDueDate = dueDateObj.toISOString().split('T')[0];
-      }
-
-      const diffDays = Math.max(0, Math.floor((now - dueTime) / (1000 * 60 * 60 * 24)));
-      if (diffDays > maxDaysOverdue) {
-        maxDaysOverdue = diffDays;
-      }
-    }
-
-    const settlement = getCanonicalBillSettlement(bill, bill.classification || consumer.consumerType);
-    totalOverdueAmount += settlement.remainingBalance;
-  });
-
-  totalOverdueAmount = Math.round(totalOverdueAmount * 100) / 100;
-
-  // Check if consumer has an active partial payment on any bill
-  const hasPartialPayment = unpaidBills.some(b => {
-    const settlement = getCanonicalBillSettlement(b, b.classification || consumer.consumerType);
-    return settlement.isPartial || settlement.paidAmount > 0;
-  });
-
-  // Count only completely unpaid cycles without partial payments for strict disconnection threshold
-  const fullyUnpaidBills = unpaidBills.filter(b => {
-    const settlement = getCanonicalBillSettlement(b, b.classification || consumer.consumerType);
-    return !settlement.isPartial && settlement.paidAmount <= 0;
-  });
-  const unpaidCycles = fullyUnpaidBills.length;
-
-  // 2 months grace period check: >= 2 fully unpaid cycles OR explicit notice issued OR (>= 60 days overdue AND >= 2 statements)
-  // When a consumer makes a partial payment, the disconnection order is suspended (halted) while maintaining the remaining balance!
-  const isExceeded = totalOverdueAmount > 0.5 && !hasPartialPayment && (
-    unpaidCycles >= 2 ||
-    unpaidBills.some(r => r.isDisconnectionNoticeIssued === true) ||
-    (maxDaysOverdue >= 60 && unpaidBills.length >= 2)
+  const summary = evaluateCanonicalAccountDelinquency(
+    allReadings,
+    consumer,
+    consumer.consumerType || 'Residential'
   );
 
   return {
-    isExceeded,
-    maxDaysOverdue,
-    unpaidCycles,
-    totalOverdueAmount,
-    oldestDueDate,
-    unpaidBills
+    isExceeded: summary.isGracePeriodNoticeEligible,
+    maxDaysOverdue: summary.maxDaysOverdue,
+    unpaidCycles: summary.overdueCycles,
+    totalOverdueAmount: summary.outstandingBalance,
+    oldestDueDate: summary.oldestDueDate,
+    unpaidBills: summary.unpaidBills,
+    overdueBills: summary.overdueBills,
   };
 }
 
@@ -368,8 +294,11 @@ export function scanAndUpdateAccounts(options?: { forceAllConsumers?: boolean })
         hasConsumerChanges = true;
         updatedToDisconnectionCount++;
 
-        // Flag unpaid readings as notice issued
-        evalResult.unpaidBills.forEach(b => {
+        // Flag genuinely overdue unpaid readings as notice issued
+        const billsToFlag = evalResult.overdueBills && evalResult.overdueBills.length > 0
+          ? evalResult.overdueBills
+          : evalResult.unpaidBills;
+        billsToFlag.forEach(b => {
           if (!b.isDisconnectionNoticeIssued) {
             b.isDisconnectionNoticeIssued = true;
             b.disconnectionDate = new Date(Date.now() + 5 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];

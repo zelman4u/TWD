@@ -19,7 +19,11 @@ import {
   X
 } from 'lucide-react';
 import { Consumer, MeterReading } from '../../types';
-import { calculateLatePenalty, getReadingEffectiveBillAmount } from '../../utils/tariffCalculator';
+import {
+  calculateLatePenalty,
+  getCanonicalBillSettlement,
+  getReadingEffectiveBillAmount,
+} from '../../utils/tariffCalculator';
 import { formatOdometerReading } from '../../utils/odometer';
 import { safeStorageGetItem, safeStorageSetStructured } from '../../services/storageSafe';
 
@@ -71,7 +75,12 @@ export const OverdueBillBanner: React.FC<OverdueBillBannerProps> = ({
   calculateCostOf,
   hasReadOverdueNotification = false,
 }) => {
-  const primaryBillId = overdueBills?.[0]?.id || '';
+  const effectiveOverdueBills = (overdueBills || []).filter((b) => {
+    const st = getCanonicalBillSettlement(b, consumerRecord?.consumerType);
+    return st.hasOutstandingBalance && st.isOverdue;
+  });
+
+  const primaryBillId = effectiveOverdueBills[0]?.id || '';
   const ownerKey = String(consumerRecord?.accountNumber || consumerRecord?.email || 'anon')
     .replace(/^#/, '')
     .trim()
@@ -100,7 +109,7 @@ export const OverdueBillBanner: React.FC<OverdueBillBannerProps> = ({
     writeOverdueBannerMode(bannerStateKey, 'dismissed');
   };
 
-  if (!overdueBills || overdueBills.length === 0) {
+  if (effectiveOverdueBills.length === 0) {
     return null;
   }
 
@@ -111,44 +120,40 @@ export const OverdueBillBanner: React.FC<OverdueBillBannerProps> = ({
 
   const isMinimized = bannerMode === 'minimized';
 
-  const primaryBill = overdueBills[0];
-  const grossCost = calculateCostOf(primaryBill, consumerRecord.consumerType);
-  const paidAmt = primaryBill.paidAmount || 0;
-  const netDue = Math.max(0, grossCost - paidAmt);
+  const primaryBill = effectiveOverdueBills[0];
+  const primarySt = getCanonicalBillSettlement(primaryBill, consumerRecord.consumerType);
+  const grossCost = primarySt.grossTotal;
+  const paidAmt = primarySt.paidAmount;
+  const netDue = primarySt.remainingBalance;
 
-  // Determine due date & days overdue
-  let dueDateObj: Date;
-  if (primaryBill.dueDate) {
-    dueDateObj = new Date(primaryBill.dueDate);
-  } else if (primaryBill.readingDate) {
-    dueDateObj = new Date(primaryBill.readingDate);
-    dueDateObj.setDate(dueDateObj.getDate() + 15);
-  } else {
-    dueDateObj = new Date('2026-06-20');
-  }
-
-  const now = new Date();
-  const diffTime = Math.max(0, now.getTime() - dueDateObj.getTime());
-  const daysOverdue = Math.max(1, Math.floor(diffTime / (1000 * 60 * 60 * 24)));
+  const dueDateObj = primarySt.dueDateObj || new Date('2026-06-20');
+  const daysOverdue = Math.max(1, primarySt.daysOverdue);
 
   // Check if consumer has an active partial payment on primary bill or overdue list
-  const hasPartialPayment = primaryBill.paymentStatus === 'partial' || (paidAmt > 0 && netDue > 0) ||
-    overdueBills.some(b => b.paymentStatus === 'partial' || (b.paidAmount && b.paidAmount > 0));
+  const hasPartialPayment =
+    primarySt.isPartial ||
+    effectiveOverdueBills.some((b) => getCanonicalBillSettlement(b, consumerRecord.consumerType).isPartial);
 
-  // Check 3-month disconnection notice criteria:
-  // (a) 3 or more unpaid billing cycles OR (b) Overdue for 90+ days OR (c) flagged by system
+  const overdueFullCyclesCount = effectiveOverdueBills.filter(
+    (b) => getCanonicalBillSettlement(b, consumerRecord.consumerType).qualifiesAsOverdueCycle
+  ).length;
+
+  // Check 3-month disconnection notice criteria strictly on genuine unpaid overdue cycles:
   // When a consumer makes a partial payment, the critical disconnection notice HALTS!
-  const isThreeMonthsOverdue = !hasPartialPayment && (daysOverdue >= 90 || overdueBills.length >= 3 || primaryBill.isDisconnectionNoticeIssued);
-  
+  const isThreeMonthsOverdue =
+    netDue > 0.01 &&
+    !hasPartialPayment &&
+    (daysOverdue >= 90 || overdueFullCyclesCount >= 3);
+
   // Standard Tagoloan Water District 10% Late Surcharge on Basic Water Charge
   const basicForPenalty = getReadingEffectiveBillAmount(
     primaryBill,
     consumerRecord.consumerType === 'Commercial' ? 'Commercial' : 'Residential'
   );
-  const latePenalty = primaryBill.penaltyAmount !== undefined 
-    ? primaryBill.penaltyAmount 
+  const latePenalty = primaryBill.penaltyAmount !== undefined
+    ? primaryBill.penaltyAmount
     : calculateLatePenalty(basicForPenalty);
-  
+
   const totalPayableWithPenalty = netDue + latePenalty;
   const formattedDueDate = primaryBill.dueDate || dueDateObj.toLocaleDateString('en-US', {
     month: 'short',
@@ -414,10 +419,10 @@ export const OverdueBillBanner: React.FC<OverdueBillBannerProps> = ({
             <span className="font-semibold text-amber-300">Overdue Water Tariff Notice</span>
             <span aria-hidden="true" className="text-slate-600">·</span>
             <span className="text-rose-400 font-medium tabular-nums">{daysOverdue} Days Past Due</span>
-            {overdueBills.length > 1 && (
+            {effectiveOverdueBills.length > 1 && (
               <>
                 <span aria-hidden="true" className="text-slate-600">·</span>
-                <span className="text-slate-400 tabular-nums">+{overdueBills.length - 1} more unpaid cycle(s)</span>
+                <span className="text-slate-400 tabular-nums">+{effectiveOverdueBills.length - 1} more unpaid cycle(s)</span>
               </>
             )}
           </div>

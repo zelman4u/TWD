@@ -104,6 +104,7 @@ import {
   calculateWaterTariff,
   calculateFranchiseTax,
   computeAccountOutstandingBalance,
+  evaluateCanonicalAccountDelinquency,
   getActiveTariffConfig,
   getCanonicalBillSettlement,
   getEffectiveRatePerM3,
@@ -1762,17 +1763,18 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
           hasHydratedReadingsOnceRef.current = true;
         }
         
-        // Check and generate automated overdue alert notifications & 3-month disconnection notices ONLY for Admin-issued bills!
-        const issuedBills = verifiedReads.filter(r => isOfficialBillIssued(r));
-        const unpaidList = issuedBills.filter(r => !getCanonicalBillSettlement(r, record.consumerType).isPaid);
+        // Check and generate automated overdue alert notifications & disconnection notices ONLY for Admin-issued bills!
+        const canonicalDelinquency = evaluateCanonicalAccountDelinquency<MeterReading>(
+          verifiedReads,
+          record,
+          record.consumerType
+        );
+        const issuedBills = canonicalDelinquency.issuedBills;
+        const unpaidList = canonicalDelinquency.unpaidBills;
 
         // Keep consumerRecord.outstandingBalance strictly synchronized with canonical remaining balances across issued bills
         if (issuedBills.length > 0 && hasValidAccId) {
-          const canonicalAccountBal = computeAccountOutstandingBalance(
-            verifiedReads,
-            record.accountNumber,
-            record.consumerType
-          );
+          const canonicalAccountBal = canonicalDelinquency.outstandingBalance;
           if (Math.abs((record.outstandingBalance || 0) - canonicalAccountBal) > 0.009) {
             record = { ...record, outstandingBalance: canonicalAccountBal };
             consumerRecordRef.current = record;
@@ -1822,64 +1824,43 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
           return null;
         });
         
-        // 1. Per-bill overdue alert (only for past Admin-issued unpaid bills)
-        issuedBills.forEach(r => {
-          if (r.paymentStatus !== 'paid') {
-            let dueDateObj: Date;
-            if (r.dueDate) {
-              dueDateObj = new Date(r.dueDate);
-            } else if (r.readingDate) {
-              dueDateObj = new Date(r.readingDate);
-              dueDateObj.setDate(dueDateObj.getDate() + 15);
-            } else {
-              dueDateObj = new Date('2026-06-20');
-            }
+        // 1. Per-bill overdue alert (only for past Admin-issued bills with genuine balance > ₱0.01)
+        canonicalDelinquency.overdueBills.forEach(r => {
+          const rSt = getCanonicalBillSettlement(r, record.consumerType);
+          if (rSt.isOverdue && rSt.hasOutstandingBalance && !alertedOverdueRef.current.has(r.id)) {
+            const net = rSt.remainingBalance;
+            const existingNotifs = mockDb.getNotifications(record.accountNumber, {
+              userId: record.linkedUserId || currentUser.id,
+              email: record.email || currentUser.email,
+              consumerId: record.id
+            });
+            const hasAlert = existingNotifs.some(
+              n => (n.readingId === r.id || n.billingPeriod === r.billingPeriod) &&
+                   ((n.title || '').toLowerCase().includes('overdue') || (n.title || '').toLowerCase().includes('urgent'))
+            );
 
-            const isPastDue = new Date() > dueDateObj;
-            if (isPastDue && !alertedOverdueRef.current.has(r.id)) {
-              const gross = calculateCostOf(r, record.consumerType);
-              const paid = r.paidAmount || 0;
-              const net = Math.max(0, gross - paid);
-
-              if (net > 0) {
-                const existingNotifs = mockDb.getNotifications(record.accountNumber, {
-                  userId: record.linkedUserId || currentUser.id,
-                  email: record.email || currentUser.email,
-                  consumerId: record.id
-                });
-                const hasAlert = existingNotifs.some(
-                  n => (n.readingId === r.id || n.billingPeriod === r.billingPeriod) &&
-                       ((n.title || '').toLowerCase().includes('overdue') || (n.title || '').toLowerCase().includes('urgent'))
-                );
-
-                if (!hasAlert) {
-                  alertedOverdueRef.current.add(r.id);
-                  mockDb.addNotification({
-                    accountNumber: record.accountNumber,
-                    consumerId: record.id,
-                    userId: record.linkedUserId || currentUser.id,
-                    consumerEmail: record.email || currentUser.email,
-                    title: `URGENT: Water Tariff Overdue — ${r.billingPeriod}`,
-                    message: `Your water tariff bill of ₱${net.toFixed(2)} for ${r.billingPeriod} (${r.consumption} m³) is past its due date. Standard 10% late surcharge applies. Settle online or upload your office payment receipt to prevent service disruption.`,
-                    type: 'billing',
-                    readingId: r.id,
-                    billingPeriod: r.billingPeriod,
-                    remainingBalance: net
-                  });
-                }
-              }
+            if (!hasAlert) {
+              alertedOverdueRef.current.add(r.id);
+              mockDb.addNotification({
+                accountNumber: record.accountNumber,
+                consumerId: record.id,
+                userId: record.linkedUserId || currentUser.id,
+                consumerEmail: record.email || currentUser.email,
+                title: `URGENT: Water Tariff Overdue — ${r.billingPeriod}`,
+                message: `Your water tariff bill of ₱${net.toFixed(2)} for ${r.billingPeriod} (${r.consumption} m³) is past its due date. Standard 10% late surcharge applies. Settle online or upload your office payment receipt to prevent service disruption.`,
+                type: 'billing',
+                readingId: r.id,
+                billingPeriod: r.billingPeriod,
+                remainingBalance: net
+              });
             }
           }
         });
 
-        // 2. Official 2-Month Disconnection & Cutting Notice Check (2+ cycles or 60+ days of past unpaid approved bills)
+        // 2. Official 2-Month Disconnection & Cutting Notice Check (strictly requires genuine unpaid overdue cycles > ₱0.50)
         // CRITICAL: When a consumer makes a partial payment, the critical disconnection warning HALTS!
-        const hasPartialGoodwill = unpaidList.some(r => r.paymentStatus === 'partial' || (r.paidAmount && r.paidAmount > 0));
-        const genuineUnpaidCycles = unpaidList.filter(r => r.paymentStatus !== 'partial' && (!r.paidAmount || r.paidAmount <= 0));
-        const has2MonthsOverdue = !hasPartialGoodwill && (
-          genuineUnpaidCycles.length >= 2 ||
-          unpaidList.some(r => r.isDisconnectionNoticeIssued === true)
-        );
+        const hasPartialGoodwill = canonicalDelinquency.hasPartialGoodwill;
+        const has2MonthsOverdue = canonicalDelinquency.isGracePeriodNoticeEligible;
 
         // Extension check: if consumer has an active extension granted, notice is deferred
         const isExtensionActive = Boolean(
@@ -1890,7 +1871,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
 
         const isCurrentlyNotice = record.status === 'Disconnection Notice' || (record.status as string) === 'disconnection_notice';
         const isConfirmedZeroOrSettled =
-          unpaidList.length === 0 &&
+          canonicalDelinquency.outstandingBalance <= 0.5 &&
           (hasCompletedFirstRemoteBillSyncRef.current || issuedBills.length > 0 || Number(record.outstandingBalance || 0) <= 0.5);
         const shouldAutoRestoreNotice =
           isCurrentlyNotice &&
@@ -2793,8 +2774,13 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
   const currentConsumptionVal = odoSummary.consumption;
   const isOdometerRollover = odoSummary.rolledOver;
 
-  // Official Billings issued by Administration
-  const billedReadings = readings.filter(r => isOfficialBillIssued(r));
+  // Official Billings & canonical delinquency summary (auto-clears ₱0.00 bills; requires genuine arrears for overdue/disconnection)
+  const delinquencySummary = evaluateCanonicalAccountDelinquency<MeterReading>(
+    readings,
+    consumerRecord || { accountNumber: currentUser.linkedAccountNumber || '', name: currentUser.name },
+    consumerRecord?.consumerType || 'Residential'
+  );
+  const billedReadings = delinquencySummary.issuedBills;
   const latestBill = billedReadings.length > 0 ? billedReadings[0] : null;
 
   // If no billing has been issued by Administration yet (or account is pending), current bill is 0.00
@@ -2803,44 +2789,22 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
       ? getCanonicalBillSettlement(latestBill, consumerRecord.consumerType)
       : null;
   const currentBillAmount = currentBillSettlement ? currentBillSettlement.remainingBalance : 0;
-  
-  // Helper: Check if an issued bill has been cleared / settled in full
+
+  // Helper: Check if an issued bill has been cleared / settled in full (includes ₱0.00 zero-balance bills)
   const isConsumerBillCleared = (r: MeterReading): boolean => {
     if (r.status === 'cancelled') return false;
-    return getCanonicalBillSettlement(r, consumerRecord?.consumerType).isPaid;
+    return !getCanonicalBillSettlement(r, consumerRecord?.consumerType).hasOutstandingBalance;
   };
 
   // Unpaid/To-Settle vs Cleared (Billing History) Admin-issued bills
-  const unpaidBills = billedReadings.filter(r => !isConsumerBillCleared(r));
-  const paidBills = billedReadings.filter(r => isConsumerBillCleared(r));
-  const partialBills = unpaidBills.filter(r => getCanonicalBillSettlement(r, consumerRecord?.consumerType).isPartial);
-  const unpaidFullBills = unpaidBills.filter(r => !getCanonicalBillSettlement(r, consumerRecord?.consumerType).isPartial);
+  const unpaidBills = delinquencySummary.unpaidBills;
+  const paidBills = delinquencySummary.paidBills;
+  const partialBills = delinquencySummary.partialBills;
+  const unpaidFullBills = delinquencySummary.unpaidFullBills;
+  const overdueBills = delinquencySummary.overdueBills;
 
-  // Helper to determine overdue status (only on Admin-issued billings)
-  const isReadingOverdue = (reading: MeterReading) => {
-    if (!isOfficialBillIssued(reading)) return false;
-    if (getCanonicalBillSettlement(reading, consumerRecord?.consumerType).isPaid) return false;
-    let dueDateObj: Date;
-    if (reading.dueDate) {
-      dueDateObj = new Date(reading.dueDate);
-    } else if (reading.readingDate) {
-      dueDateObj = new Date(reading.readingDate);
-      dueDateObj.setDate(dueDateObj.getDate() + 15);
-    } else {
-      return false;
-    }
-    if (Number.isNaN(dueDateObj.getTime())) return false;
-    return new Date() > dueDateObj;
-  };
-
-  const overdueBills = billedReadings.filter(r => isReadingOverdue(r));
-  
-  // Dynamic accurate outstanding sum across Admin-issued billings only (strictly honors partial payments)
-  const outstandingSum = Math.round(
-    unpaidBills.reduce((acc, b) => {
-      return acc + getCanonicalBillSettlement(b, consumerRecord?.consumerType).remainingBalance;
-    }, 0) * 100
-  ) / 100;
+  // Dynamic accurate outstanding sum across genuinely unsettled bills only
+  const outstandingSum = delinquencySummary.outstandingBalance;
 
   const partialBalanceSum = Math.round(
     partialBills.reduce((acc, b) => {
@@ -2848,11 +2812,12 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
     }, 0) * 100
   ) / 100;
 
-  // Guard Disconnection Notice display against stale zero-balance flags
+  // Guard Disconnection Notice display strictly against zero-balance or non-overdue accounts
   const hasActiveDisconnectionNotice = Boolean(
     consumerRecord &&
       (consumerRecord.status === 'Disconnection Notice' || (consumerRecord.status as string) === 'disconnection_notice') &&
-      (unpaidBills.length > 0 || outstandingSum > 0.5 || (!hasCompletedFirstRemoteBillSyncRef.current && Number(consumerRecord.outstandingBalance || 0) > 0.5))
+      ((outstandingSum > 0.5 && (delinquencySummary.isGracePeriodNoticeEligible || overdueBills.length > 0)) ||
+        (!hasCompletedFirstRemoteBillSyncRef.current && Number(consumerRecord.outstandingBalance || 0) > 0.5))
   );
 
   // Trend vs Previous Month & Problem / Leak Detection
@@ -3764,9 +3729,26 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                   </div>
                 </div>
               </div>
-              {unpaidBills.length > 0 ? (
-                <span className="px-2 py-0.5 bg-rose-500 text-white text-[10px] font-black rounded-full shadow-xs">
-                  {unpaidBills.length} unpaid
+              {!isAccountPending && unpaidBills.length > 0 ? (
+                <span
+                  className={`px-2 py-0.5 text-[10px] font-black rounded-full shadow-xs whitespace-nowrap shrink-0 tabular-nums ${
+                    unpaidFullBills.length > 0 && partialBills.length === 0
+                      ? 'bg-rose-500 text-white'
+                      : 'bg-amber-500 text-slate-950'
+                  }`}
+                  title={
+                    partialBills.length > 0 && unpaidFullBills.length > 0
+                      ? `${unpaidFullBills.length} unpaid · ${partialBills.length} partial balance`
+                      : partialBills.length > 0
+                      ? `${partialBills.length} bill(s) with partial balance`
+                      : `${unpaidFullBills.length} unpaid bill(s)`
+                  }
+                >
+                  {unpaidFullBills.length > 0 && partialBills.length === 0
+                    ? `${unpaidFullBills.length} unpaid`
+                    : partialBills.length > 0 && unpaidFullBills.length === 0
+                    ? `${partialBills.length} partial`
+                    : `${unpaidBills.length} due`}
                 </span>
               ) : (
                 <ChevronRight className={`h-3.5 w-3.5 shrink-0 ${activeTab === 'bills' ? 'rotate-90 text-white' : 'text-slate-600 group-hover:text-slate-400'}`} />
@@ -3819,7 +3801,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                 </div>
               </div>
               {unreadReportsCount > 0 ? (
-                <span className="px-1.5 py-0.5 bg-amber-400 text-slate-950 text-[10px] font-black rounded-full shadow-xs">
+                <span className="px-2 py-0.5 bg-amber-400 text-slate-950 text-[10px] font-black rounded-full shadow-xs whitespace-nowrap shrink-0 tabular-nums">
                   {unreadReportsCount} new
                 </span>
               ) : (
@@ -3849,7 +3831,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                 </div>
               </div>
               {unreadNotifCount > 0 ? (
-                <span className="px-1.5 py-0.5 bg-blue-500 text-white text-[10px] font-black rounded-full">
+                <span className="px-2 py-0.5 bg-blue-500 text-white text-[10px] font-black rounded-full whitespace-nowrap shrink-0 tabular-nums">
                   {unreadNotifCount}
                 </span>
               ) : (
@@ -5647,10 +5629,11 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                       Y-Axis: Billed Amount (₱)
                     </div>
                     {chartBillings.map((r, idx) => {
-                      const cost = calculateCostOf(r, consumerRecord.consumerType);
-                      const maxCost = Math.max(...chartBillings.map(c => calculateCostOf(c, consumerRecord.consumerType)), 500);
+                      const chartSt = getCanonicalBillSettlement(r, consumerRecord.consumerType);
+                      const cost = chartSt.grossTotal;
+                      const maxCost = Math.max(...chartBillings.map(c => getCanonicalBillSettlement(c, consumerRecord.consumerType).grossTotal), 500);
                       const barHeight = Math.max(20, Math.min(180, (cost / maxCost) * 170));
-                      const isPaid = r.paymentStatus === 'paid';
+                      const isPaid = chartSt.isPaid;
 
                       return (
                         <div key={`chart-cost-${r.id || r.billingPeriod || idx}`} className="flex flex-col items-center space-y-2 w-14 group">
@@ -5710,11 +5693,12 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                     </div>
                   ) : (
                     billedReadings.slice(0, 3).map((r, idx) => {
-                      const cost = calculateCostOf(r, consumerRecord.consumerType);
-                      const isPaid = r.paymentStatus === 'paid';
-                      const isPartial = r.paymentStatus === 'partial';
-                      const paidAmt = r.paidAmount || 0;
-                      const remainingDue = Math.max(0, cost - paidAmt);
+                      const st = getCanonicalBillSettlement(r, consumerRecord.consumerType);
+                      const cost = st.grossTotal;
+                      const isPaid = st.isPaid;
+                      const isPartial = st.isPartial;
+                      const paidAmt = st.paidAmount;
+                      const remainingDue = st.remainingBalance;
 
                       const isHighlight = highlightedReadingId === r.id;
 
@@ -5907,7 +5891,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
               const filteredBills = sourceBills
                 .filter(r => {
                   if (consumerBillingSection === 'billed') {
-                    const isPart = r.paymentStatus === 'partial' || (r.paidAmount || 0) > 0;
+                    const isPart = getCanonicalBillSettlement(r, consumerRecord?.consumerType).isPartial;
                     if (billFilter === 'unpaid') return !isPart;
                     if (billFilter === 'partial') return isPart;
                     return true;
@@ -7585,22 +7569,50 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                                 </button>
                               )}
 
-                              {/* Direct Pay Action if Unpaid */}
-                              {isBilling && unpaidBills.length > 0 && (
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    const targetBill = billedReadings.find(r => r.id === n.readingId || r.billingPeriod === n.billingPeriod) || unpaidBills[0];
-                                    setActiveTab('bills');
-                                    handleStartPayment(targetBill, 'full');
-                                  }}
-                                  className="px-3.5 py-2 bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center space-x-1.5 cursor-pointer"
-                                >
-                                  <CreditCard className="h-3.5 w-3.5" />
-                                  <span>Settle Now</span>
-                                </button>
-                              )}
+                              {/* Direct Pay or Receipt Action matched to Notification Bill */}
+                              {isBilling && (() => {
+                                const matchedBill = billedReadings.find(
+                                  r =>
+                                    (n.readingId && r.id === n.readingId) ||
+                                    (n.billingPeriod && (r.billingPeriod || '').toLowerCase() === (n.billingPeriod || '').toLowerCase())
+                                );
+                                const matchedSt = matchedBill
+                                  ? getCanonicalBillSettlement(matchedBill, consumerRecord?.consumerType)
+                                  : null;
+
+                                if (matchedBill && matchedSt?.isPaid) {
+                                  return (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setReceiptDetailModal(matchedBill);
+                                      }}
+                                      className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center space-x-1.5 cursor-pointer"
+                                    >
+                                      <ReceiptText className="h-3.5 w-3.5" />
+                                      <span>Receipt</span>
+                                    </button>
+                                  );
+                                }
+
+                                const targetBill = matchedBill || unpaidBills[0];
+                                if (!targetBill) return null;
+                                return (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setActiveTab('bills');
+                                      handleStartPayment(targetBill, 'full');
+                                    }}
+                                    className="px-3.5 py-2 bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center space-x-1.5 cursor-pointer"
+                                  >
+                                    <CreditCard className="h-3.5 w-3.5" />
+                                    <span>Settle Now</span>
+                                  </button>
+                                );
+                              })()}
                             </>
                           )}
 

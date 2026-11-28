@@ -178,15 +178,7 @@ export function computeBillBreakdown(
   const rawRemaining = settlement ? settlement.remainingBalance : Math.max(0, totalAmount - paidAmount);
 
   const dueDate = reading?.dueDate || '—';
-  const dueDateObj = reading?.dueDate ? new Date(reading.dueDate) : null;
-  const isOverdue = Boolean(
-    reading &&
-      dueDateObj &&
-      !Number.isNaN(dueDateObj.getTime()) &&
-      new Date() > dueDateObj &&
-      rawRemaining > 0 &&
-      !settlement?.isPaid
-  );
+  const isOverdue = Boolean(settlement?.isOverdue);
 
   const netRemainingDue = settlement?.isPaid
     ? 0
@@ -609,14 +601,30 @@ export const BillDetails: React.FC<BillDetailsProps> = ({
               </div>
             </div>
 
-            {/* Meter Reader / Field Inspection Row */}
-            <div className="mt-2.5 pt-1.5 border-t border-slate-800/40 print:border-slate-200 flex justify-between items-baseline text-xs">
-              <span className="font-bold text-slate-400 print:text-slate-600 text-left">
-                Meter Reader / Inspection:
-              </span>
-              <span className="font-medium text-slate-200 print:text-slate-800 text-right uppercase">
-                {breakdown.meterReaderName} • {breakdown.meterReaderDate}
-              </span>
+            {/* Reading Date, Billing Date & Field Inspection Row */}
+            <div className="mt-2.5 pt-1.5 border-t border-slate-800/40 print:border-slate-200 grid grid-cols-1 sm:grid-cols-2 gap-x-8 gap-y-1 text-xs">
+              <div className="flex justify-between items-baseline">
+                <span className="font-bold text-slate-400 print:text-slate-600 text-left">
+                  Reading Date / Inspector:
+                </span>
+                <span className="font-medium text-slate-200 print:text-slate-800 text-right uppercase">
+                  {breakdown.meterReaderDate} • {breakdown.meterReaderName}
+                </span>
+              </div>
+              <div className="flex justify-between items-baseline">
+                <span className="font-bold text-slate-400 print:text-slate-600 text-left">
+                  Billing Date Issued:
+                </span>
+                <span className="font-medium text-slate-200 print:text-slate-800 text-right font-mono tabular-nums">
+                  {reading?.billingIssuedAt
+                    ? new Date(reading.billingIssuedAt).toLocaleDateString('en-US', {
+                        month: 'short',
+                        day: 'numeric',
+                        year: 'numeric',
+                      })
+                    : breakdown.meterReaderDate}
+                </span>
+              </div>
             </div>
           </div>
 

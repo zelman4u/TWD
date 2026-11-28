@@ -19,7 +19,12 @@ import {
   ArrowRight
 } from 'lucide-react';
 import { Consumer, MeterReading } from '../../types';
-import { calculateLatePenalty, getCanonicalBillSettlement, getReadingEffectiveBillAmount } from '../../utils/tariffCalculator';
+import {
+  calculateLatePenalty,
+  evaluateCanonicalAccountDelinquency,
+  getCanonicalBillSettlement,
+  getReadingEffectiveBillAmount,
+} from '../../utils/tariffCalculator';
 
 interface DynamicDueAlertProps {
   consumerRecord: Consumer;
@@ -49,60 +54,79 @@ export const DynamicDueAlert: React.FC<DynamicDueAlertProps> = ({
     return null;
   }
 
+  const canonical = evaluateCanonicalAccountDelinquency(
+    readings,
+    consumerRecord,
+    consumerRecord.consumerType
+  );
+
+  // Filter strictly to bills with genuine remaining balance > ₱0.01
+  const effectiveUnpaidBills =
+    canonical.unpaidBills.length > 0
+      ? canonical.unpaidBills
+      : (unpaidBills || []).filter(
+          (r) => getCanonicalBillSettlement(r, consumerRecord.consumerType).hasOutstandingBalance
+        );
+  const effectiveOverdueBills =
+    canonical.overdueBills.length > 0
+      ? canonical.overdueBills
+      : (overdueBills || []).filter((r) => {
+          const st = getCanonicalBillSettlement(r, consumerRecord.consumerType);
+          return st.hasOutstandingBalance && st.isOverdue;
+        });
+
   // Identify current / latest active unsettled or verified reading
-  const latestReading = unpaidBills && unpaidBills.length > 0 ? unpaidBills[0] : readings[0];
+  const latestReading = effectiveUnpaidBills.length > 0 ? effectiveUnpaidBills[0] : readings[0];
   const latestSt = getCanonicalBillSettlement(latestReading, consumerRecord.consumerType);
   const grossLatestCost = latestSt.grossTotal;
   const paidLatestAmt = latestSt.paidAmount;
   const netLatestDue = latestSt.remainingBalance;
-  const isLatestPaid = latestSt.isPaid;
+  const isLatestPaid = !latestSt.hasOutstandingBalance;
 
   // Calculate Due Date for Current/Latest Reading
-  let currentDueDateObj: Date;
-  if (latestReading.dueDate) {
-    currentDueDateObj = new Date(latestReading.dueDate);
-  } else if (latestReading.readingDate) {
-    currentDueDateObj = new Date(latestReading.readingDate);
-    currentDueDateObj.setDate(currentDueDateObj.getDate() + 15);
-  } else {
-    currentDueDateObj = new Date();
-    currentDueDateObj.setDate(currentDueDateObj.getDate() + 10);
-  }
+  const currentDueDateObj = latestSt.dueDateObj || (() => {
+    const d = new Date();
+    d.setDate(d.getDate() + 10);
+    return d;
+  })();
 
   const now = new Date();
   const timeDiff = currentDueDateObj.getTime() - now.getTime();
   const remainingDays = Math.ceil(timeDiff / (1000 * 60 * 60 * 24));
 
-  // Overdue calculations across all overdue bills
-  const hasOverdue = overdueBills && overdueBills.length > 0;
+  // Overdue calculations strictly across genuinely unsettled overdue bills
   const overdueTotalNet = Math.round(
-    overdueBills.reduce((sum, r) => {
+    effectiveOverdueBills.reduce((sum, r) => {
       return sum + getCanonicalBillSettlement(r, consumerRecord.consumerType).remainingBalance;
     }, 0) * 100
   ) / 100;
+  const hasOverdue = effectiveOverdueBills.length > 0 && overdueTotalNet > 0.01;
 
-  const totalPenalties = overdueBills.reduce((sum, r) => {
-    const basicAmt = getReadingEffectiveBillAmount(
-      r,
-      consumerRecord.consumerType === 'Commercial' ? 'Commercial' : 'Residential'
-    );
-    const pen = r.penaltyAmount !== undefined ? r.penaltyAmount : calculateLatePenalty(basicAmt);
-    return sum + pen;
-  }, 0);
+  const totalPenalties = hasOverdue
+    ? Math.round(
+        effectiveOverdueBills.reduce((sum, r) => {
+          const basicAmt = getReadingEffectiveBillAmount(
+            r,
+            consumerRecord.consumerType === 'Commercial' ? 'Commercial' : 'Residential'
+          );
+          const pen = r.penaltyAmount !== undefined ? r.penaltyAmount : calculateLatePenalty(basicAmt);
+          return sum + pen;
+        }, 0) * 100
+      ) / 100
+    : 0;
 
-  const totalOverdueWithPenalty = overdueTotalNet + totalPenalties;
+  const totalOverdueWithPenalty = Math.round((overdueTotalNet + totalPenalties) * 100) / 100;
 
   // Check if consumer has an active partial payment
-  const hasPartialGoodwill = (overdueBills && overdueBills.some(r => r.paymentStatus === 'partial' || (r.paidAmount && r.paidAmount > 0))) ||
-    (latestSt.isPartial || (latestReading.paidAmount && latestReading.paidAmount > 0));
+  const hasPartialGoodwill =
+    effectiveOverdueBills.some((r) => getCanonicalBillSettlement(r, consumerRecord.consumerType).isPartial) ||
+    latestSt.isPartial;
 
-  // Check 3-month / 90-day critical disconnection criteria
-  // When a consumer has made a partial payment, the critical disconnection warning HALTS!
-  const isCriticalDisconnection = !hasPartialGoodwill && (overdueBills.length >= 3 || overdueBills.some(r => {
-    let d = r.dueDate ? new Date(r.dueDate) : (r.readingDate ? new Date(r.readingDate) : new Date());
-    const diff = (now.getTime() - d.getTime()) / (1000 * 60 * 60 * 24);
-    return diff >= 90 || r.isDisconnectionNoticeIssued;
-  }));
+  // 3+ genuinely unpaid overdue cycles (or 90+ days overdue) with real balance > ₱0.01 triggers Final Disconnection Notice
+  const isCriticalDisconnection =
+    hasOverdue &&
+    !hasPartialGoodwill &&
+    canonical.isCriticalDisconnectionEligible;
 
   const formattedDueDate = currentDueDateObj.toLocaleDateString('en-US', {
     month: 'short',
@@ -115,7 +139,7 @@ export const DynamicDueAlert: React.FC<DynamicDueAlertProps> = ({
 
   if (isCriticalDisconnection) {
     alertTier = 'critical_overdue';
-  } else if (hasPartialGoodwill && (overdueTotalNet > 0 || netLatestDue > 0)) {
+  } else if (hasPartialGoodwill && (overdueTotalNet > 0.01 || netLatestDue > 0.01)) {
     alertTier = 'partial_halt';
   } else if (hasOverdue) {
     alertTier = 'overdue';
@@ -172,7 +196,7 @@ export const DynamicDueAlert: React.FC<DynamicDueAlertProps> = ({
 
   // 1b. PARTIAL PAYMENT ACKNOWLEDGED · DISCONNECTION HALTED STATE
   if (alertTier === 'partial_halt') {
-    const activeTargetBill = overdueBills && overdueBills.length > 0 ? overdueBills[0] : latestReading;
+    const activeTargetBill = effectiveOverdueBills.length > 0 ? effectiveOverdueBills[0] : latestReading;
     const activeSettlement = getCanonicalBillSettlement(activeTargetBill, consumerRecord.consumerType);
     const activeRemaining = overdueTotalNet > 0 ? overdueTotalNet : netLatestDue;
     const activePaid = activeSettlement.paidAmount || (consumerRecord.outstandingBalance ? Math.max(0, activeSettlement.grossTotal - activeRemaining) : 0);
@@ -261,7 +285,7 @@ export const DynamicDueAlert: React.FC<DynamicDueAlertProps> = ({
                 <span>{isCritical ? 'Final Disconnection Notice' : 'Overdue Balance Notice'}</span>
               </span>
               <span aria-hidden="true" className="text-slate-600">·</span>
-              <span className="text-slate-300 tabular-nums">{overdueBills.length} Cycle(s) Past Due</span>
+              <span className="text-slate-300 tabular-nums">{effectiveOverdueBills.length} Cycle(s) Past Due</span>
               <span aria-hidden="true" className="text-slate-600">·</span>
               <span className="font-mono tabular-nums text-slate-400">Account #{consumerRecord.accountNumber}</span>
             </div>
@@ -276,12 +300,14 @@ export const DynamicDueAlert: React.FC<DynamicDueAlertProps> = ({
               <p className="text-sm text-slate-200 leading-[1.6]">
                 {isCritical
                   ? 'Your water account has 3 or more unpaid billing cycles (or 90+ days overdue). Settle immediately or upload your cashier receipt to avoid physical line disconnection.'
-                  : `Your water statement passed its due date (${formattedDueDate}). Standard 10% late surcharge applies. Please settle promptly to prevent service interruption.`}
+                  : effectiveOverdueBills.length >= 2
+                    ? `You have ${effectiveOverdueBills.length} overdue billing cycles totaling ₱${overdueTotalNet.toFixed(2)}. Standard 10% late surcharge applies. Please settle promptly to prevent service disconnection.`
+                    : `Your water statement passed its due date (${formattedDueDate}). Standard 10% late surcharge applies. Please settle promptly to prevent service interruption.`}
               </p>
             </div>
 
             <div className="flex flex-wrap items-center gap-2 pt-0.5">
-              {overdueBills.slice(0, 3).map((b, idx) => {
+              {effectiveOverdueBills.slice(0, 3).map((b, idx) => {
                 const bNet = getCanonicalBillSettlement(b, consumerRecord.consumerType).remainingBalance;
                 return (
                   <div
@@ -294,15 +320,15 @@ export const DynamicDueAlert: React.FC<DynamicDueAlertProps> = ({
                   </div>
                 );
               })}
-              {overdueBills.length > 3 && (
-                <span className="text-xs text-amber-300 font-semibold">+{overdueBills.length - 3} more</span>
+              {effectiveOverdueBills.length > 3 && (
+                <span className="text-xs text-amber-300 font-semibold">+{effectiveOverdueBills.length - 3} more</span>
               )}
             </div>
           </div>
 
           <div className="flex flex-col sm:flex-row lg:flex-col gap-2.5 shrink-0 w-full lg:w-auto">
             <button
-              onClick={() => onUploadReceipt(overdueBills[0])}
+              onClick={() => onUploadReceipt(effectiveOverdueBills[0])}
               className="px-5 py-3 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs sm:text-sm rounded-xl transition flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap tabular-nums"
               id="dynamic-alert-pay-overdue-btn"
             >
@@ -312,7 +338,7 @@ export const DynamicDueAlert: React.FC<DynamicDueAlertProps> = ({
 
             <div className="flex items-center gap-2 w-full">
               <button
-                onClick={() => onUploadReceipt(overdueBills[0])}
+                onClick={() => onUploadReceipt(effectiveOverdueBills[0])}
                 className="flex-1 px-4 py-2.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 font-semibold text-xs rounded-xl transition flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
                 id="dynamic-alert-upload-receipt-btn"
                 title="Already paid at municipal hall? Upload OR"
@@ -322,7 +348,7 @@ export const DynamicDueAlert: React.FC<DynamicDueAlertProps> = ({
               </button>
 
               <button
-                onClick={() => onViewBillDetails(overdueBills[0])}
+                onClick={() => onViewBillDetails(effectiveOverdueBills[0])}
                 className="px-3.5 py-2.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-semibold text-xs rounded-xl transition flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
                 id="dynamic-alert-details-btn"
               >

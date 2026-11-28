@@ -517,7 +517,10 @@ export function normalizeReadingToOfficialBaseline<
     billingIssuedAt?: string;
     invoiceNumber?: string;
     orNumber?: string;
+    readingDate?: string;
     dueDate?: string;
+    billingPeriod?: string;
+    isDisconnectionNoticeIssued?: boolean;
     isAnomaly?: boolean;
     anomalyReason?: string;
     meterCondition?: string;
@@ -535,6 +538,12 @@ export function normalizeReadingToOfficialBaseline<
   const prev = odo.previousReading;
   const curr = odo.currentReading;
   const m3 = odo.consumption;
+
+  const repairedBillingPeriod = repairMismatchedBillingPeriod(
+    reading.billingPeriod,
+    reading.readingDate,
+    reading.dueDate
+  );
 
   const hasConditionAlert = Boolean(
     reading.isAnomaly ||
@@ -565,14 +574,21 @@ export function normalizeReadingToOfficialBaseline<
         (reading.classification as 'Residential' | 'Commercial') || 'Residential'
       );
       const rawPaid = Math.max(0, Math.round((Number(reading.paidAmount) || 0) * 100) / 100);
+      const isZeroBalance = assessment.totalBeforeDue <= 0.01;
       const isCleared =
         reading.paymentStatus === 'paid' ||
-        (assessment.totalBeforeDue > 0 && assessment.totalBeforeDue - rawPaid <= 0.01);
-      const nextPaid = isCleared ? Math.max(rawPaid, assessment.totalBeforeDue) : rawPaid;
+        isZeroBalance ||
+        assessment.totalBeforeDue - rawPaid <= 0.01;
+      const nextPaid = isCleared
+        ? isZeroBalance
+          ? rawPaid
+          : Math.max(rawPaid, assessment.totalBeforeDue)
+        : rawPaid;
       const nextRem = isCleared
         ? 0
         : Math.max(0, Math.round((assessment.totalBeforeDue - nextPaid) * 100) / 100);
       const nextPayStatus = isCleared ? 'paid' : nextPaid > 0 ? 'partial' : reading.paymentStatus || 'unpaid';
+      const nextDiscFlag = isCleared ? false : reading.isDisconnectionNoticeIssued;
 
       if (
         !needsAnomalyUpgrade &&
@@ -580,11 +596,13 @@ export function normalizeReadingToOfficialBaseline<
         reading.presentReading === curr &&
         reading.currentReading === curr &&
         reading.consumption === m3 &&
+        (repairedBillingPeriod === undefined || reading.billingPeriod === repairedBillingPeriod) &&
         reading.billAmount === assessment.basicCharge &&
         reading.franchiseTax === assessment.franchiseTax &&
         reading.totalAmount === assessment.totalBeforeDue &&
         reading.remainingBalance === nextRem &&
         reading.paymentStatus === nextPayStatus &&
+        reading.isDisconnectionNoticeIssued === nextDiscFlag &&
         (nextPaid === 0 || reading.paidAmount === nextPaid)
       ) {
         return reading;
@@ -592,6 +610,7 @@ export function normalizeReadingToOfficialBaseline<
 
       return {
         ...reading,
+        ...(repairedBillingPeriod ? { billingPeriod: repairedBillingPeriod } : {}),
         previousReading: prev,
         presentReading: curr,
         currentReading: curr,
@@ -607,6 +626,7 @@ export function normalizeReadingToOfficialBaseline<
         ...(nextPaid > 0 ? { paidAmount: nextPaid } : {}),
         remainingBalance: nextRem,
         paymentStatus: nextPayStatus,
+        ...(isCleared ? { isDisconnectionNoticeIssued: false } : {}),
       };
     }
 
@@ -689,9 +709,10 @@ export function normalizeReadingToOfficialBaseline<
       : calculateLatePenalty(basic, DEFAULT_TARIFF_CONFIG);
   const afterDue = Math.round((total + pen) * 100) / 100;
   const rawPaid = Math.max(0, Math.round((Number(reading.paidAmount) || 0) * 100) / 100);
+  const isZeroBalance = total <= 0.01;
   const isCleared =
-    reading.paymentStatus === 'paid' || (total > 0 && total - rawPaid <= 0.01);
-  const effectivePaid = isCleared ? Math.max(rawPaid, total) : rawPaid;
+    reading.paymentStatus === 'paid' || isZeroBalance || total - rawPaid <= 0.01;
+  const effectivePaid = isCleared ? (isZeroBalance ? rawPaid : Math.max(rawPaid, total)) : rawPaid;
   const rem = isCleared ? 0 : Math.round(Math.max(0, total - effectivePaid) * 100) / 100;
   const nextPaymentStatus = isCleared
     ? 'paid'
@@ -701,6 +722,7 @@ export function normalizeReadingToOfficialBaseline<
 
   return {
     ...reading,
+    ...(repairedBillingPeriod ? { billingPeriod: repairedBillingPeriod } : {}),
     status: isIssuedOrPaid && reading.status !== 'cancelled' ? 'verified' : resolvedUnbilledStatus,
     ...(isIssuedOrPaid ? { isBillingIssued: true } : {}),
     ...(shouldFlagHighUsage && !isIssuedOrPaid
@@ -719,6 +741,7 @@ export function normalizeReadingToOfficialBaseline<
     ...(effectivePaid > 0 ? { paidAmount: effectivePaid } : {}),
     remainingBalance: rem,
     paymentStatus: nextPaymentStatus,
+    ...(isCleared ? { isDisconnectionNoticeIssued: false } : {}),
     tariffBaselineSchema: OFFICIAL_TARIFF_BASELINE_SCHEMA,
   };
 }
@@ -962,12 +985,111 @@ export function computeDefaultDueDate(referenceDate?: string): string {
 }
 
 /**
+ * Parses a date string robustly into a local Date (handling YYYY-MM-DD as local calendar date).
+ */
+function parseCalendarDate(value?: string | null): Date | null {
+  if (!value) return null;
+  const trimmed = String(value).trim();
+  if (!trimmed) return null;
+  const isoMatch = /^(\d{4})-(\d{2})-(\d{2})/.exec(trimmed);
+  if (isoMatch) {
+    const year = Number(isoMatch[1]);
+    const monthIdx = Number(isoMatch[2]) - 1;
+    const day = Number(isoMatch[3]);
+    const d = new Date(year, monthIdx, day);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+  const parsed = new Date(trimmed);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+/**
+ * Derives the official Billing Period label (e.g., "September 2026") independently from Billing Date (when issued),
+ * anchored to the Due Date's billing cycle month (or Reading Date + 15 days).
+ * Example: Reading Date Aug 25, 2026 -> Due Date Sep 9, 2026 -> Billing Period "September 2026".
+ */
+export function deriveBillingPeriodFromSchedule(
+  readingDate?: string | null,
+  dueDate?: string | null
+): string {
+  const parsedDue = parseCalendarDate(dueDate);
+  if (parsedDue) {
+    return parsedDue.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+  }
+  const parsedRead = parseCalendarDate(readingDate);
+  if (parsedRead) {
+    const cycleDue = new Date(parsedRead.getTime());
+    cycleDue.setDate(cycleDue.getDate() + 15);
+    return cycleDue.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+  }
+  return new Date().toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+}
+
+/**
+ * Repairs legacy records where billingPeriod defaulted to the generation month (e.g. "November 2026")
+ * while both Reading Date and Due Date belong to an earlier cycle (e.g. Aug 25 / Sep 9, 2026).
+ * Preserves intentionally extended bills whose billingPeriod matches their Reading Date month.
+ */
+export function repairMismatchedBillingPeriod(
+  billingPeriod?: string | null,
+  readingDate?: string | null,
+  dueDate?: string | null
+): string | undefined {
+  const trimmedPeriod = String(billingPeriod || '').trim();
+  const parsedDue = parseCalendarDate(dueDate);
+  if (!parsedDue) return trimmedPeriod || undefined;
+
+  const dueMonthLabel = parsedDue.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+  if (!trimmedPeriod) return dueMonthLabel;
+
+  const parsedRead = parseCalendarDate(readingDate);
+  const readMonthLabel = parsedRead
+    ? parsedRead.toLocaleDateString('en-US', { month: 'long', year: 'numeric' })
+    : '';
+
+  const periodMatchesDue = trimmedPeriod.toLowerCase() === dueMonthLabel.toLowerCase();
+  const periodMatchesRead = Boolean(readMonthLabel && trimmedPeriod.toLowerCase() === readMonthLabel.toLowerCase());
+  if (!periodMatchesDue && !periodMatchesRead) {
+    return dueMonthLabel;
+  }
+  return trimmedPeriod;
+}
+
+/**
+ * Parses a reading's authoritative due-date cutoff (end of calendar due date in local time).
+ */
+export function parseBillDueDateCutoffMs(reading: any): { dueDateObj: Date; dueCutoffMs: number } | null {
+  if (!reading) return null;
+  let dueDateObj = parseCalendarDate(reading.dueDate);
+  if (!dueDateObj) {
+    const readObj = parseCalendarDate(reading.readingDate);
+    if (!readObj) return null;
+    dueDateObj = new Date(readObj.getTime());
+    dueDateObj.setDate(dueDateObj.getDate() + 15);
+  }
+  const endOfDay = new Date(
+    dueDateObj.getFullYear(),
+    dueDateObj.getMonth(),
+    dueDateObj.getDate(),
+    23,
+    59,
+    59,
+    999
+  );
+  return { dueDateObj, dueCutoffMs: endOfDay.getTime() };
+}
+
+/**
  * Canonical single-source-of-truth settlement summary for any MeterReading.
- * Guarantees `paidAmount + remainingBalance === grossTotal` (within 1 centavo) across Admin & Consumer portals.
+ * Guarantees:
+ * - Zero-balance bills (₱0.00 total amount due) are automatically cleared without requiring payment.
+ * - Bills with positive arrears or water charges are never auto-cleared until paid.
+ * - Overdue & unpaid-cycle flags strictly require genuine remaining balance > ₱0.01.
  */
 export function getCanonicalBillSettlement(
   reading: any,
-  fallbackClassification: 'Residential' | 'Commercial' | 'RES' | 'COMM' | string = 'Residential'
+  fallbackClassification: 'Residential' | 'Commercial' | 'RES' | 'COMM' | string = 'Residential',
+  referenceNowMs: number = Date.now()
 ) {
   const cls: 'Residential' | 'Commercial' =
     (reading?.classification || fallbackClassification) === 'Commercial' ||
@@ -990,26 +1112,52 @@ export function getCanonicalBillSettlement(
       isCleared: false,
       isPaid: false,
       isPartial: false,
-      isUnpaid: true,
+      isUnpaid: false,
+      isZeroBalance: cancelledGross <= 0.01,
+      hasOutstandingBalance: false,
+      isOverdue: false,
+      daysOverdue: 0,
+      dueDateObj: null as Date | null,
+      qualifiesAsUnpaidCycle: false,
+      qualifiesAsOverdueCycle: false,
     };
   }
 
   const assessment = getReadingTotalAssessment(reading, cls);
   const grossTotal = assessment.totalBeforeDue;
   const rawPaid = Math.max(0, Math.round((Number(reading.paidAmount) || 0) * 100) / 100);
+  const isZeroBalance = grossTotal <= 0.01;
   const isCleared =
-    reading.paymentStatus === 'paid' || (grossTotal > 0 && grossTotal - rawPaid <= 0.01);
-  const paidAmount = isCleared ? Math.max(rawPaid, grossTotal) : rawPaid;
+    reading.paymentStatus === 'paid' || isZeroBalance || grossTotal - rawPaid <= 0.01;
+  const paidAmount = isCleared
+    ? isZeroBalance
+      ? rawPaid
+      : Math.max(rawPaid, grossTotal)
+    : rawPaid;
   const remainingBalance = isCleared
     ? 0
     : Math.max(0, Math.round((grossTotal - paidAmount) * 100) / 100);
-  const isPartial = !isCleared && (paidAmount > 0 || reading.paymentStatus === 'partial');
-  const isUnpaid = !isCleared && !isPartial;
+  const hasOutstandingBalance = !isCleared && remainingBalance > 0.01;
+  const isPartial =
+    hasOutstandingBalance && (paidAmount > 0 || reading.paymentStatus === 'partial');
+  const isUnpaid = hasOutstandingBalance && !isPartial;
   const paymentStatus: 'paid' | 'partial' | 'unpaid' = isCleared
     ? 'paid'
     : isPartial
       ? 'partial'
       : 'unpaid';
+
+  const issued = isOfficialBillIssued(reading);
+  const dueInfo = parseBillDueDateCutoffMs(reading);
+  const isOverdue = Boolean(
+    issued && hasOutstandingBalance && dueInfo && referenceNowMs > dueInfo.dueCutoffMs
+  );
+  const daysOverdue =
+    isOverdue && dueInfo
+      ? Math.max(1, Math.floor((referenceNowMs - dueInfo.dueCutoffMs) / (1000 * 60 * 60 * 24)) + 1)
+      : 0;
+  const qualifiesAsUnpaidCycle = Boolean(issued && isUnpaid && hasOutstandingBalance);
+  const qualifiesAsOverdueCycle = Boolean(isOverdue && isUnpaid && hasOutstandingBalance);
 
   return {
     grossTotal,
@@ -1025,6 +1173,172 @@ export function getCanonicalBillSettlement(
     isPaid: isCleared,
     isPartial,
     isUnpaid,
+    isZeroBalance,
+    hasOutstandingBalance,
+    isOverdue,
+    daysOverdue,
+    dueDateObj: dueInfo ? dueInfo.dueDateObj : null,
+    qualifiesAsUnpaidCycle,
+    qualifiesAsOverdueCycle,
+  };
+}
+
+export interface CanonicalAccountDelinquencySummary<T = any> {
+  issuedBills: T[];
+  unpaidBills: T[];
+  paidBills: T[];
+  partialBills: T[];
+  unpaidFullBills: T[];
+  overdueBills: T[];
+  outstandingBalance: number;
+  unpaidCycles: number;
+  overdueCycles: number;
+  maxDaysOverdue: number;
+  oldestDueDate: string | null;
+  hasPartialGoodwill: boolean;
+  hasOverdueWarning: boolean;
+  isGracePeriodNoticeEligible: boolean;
+  isCriticalDisconnectionEligible: boolean;
+}
+
+/**
+ * Single shared canonical account delinquency & balance evaluator across Consumer Portal,
+ * Dynamic Due Alert, Overdue Banner, Grace Period Scanner, and Admin Account Summary.
+ */
+export function evaluateCanonicalAccountDelinquency<
+  T extends {
+    status?: string;
+    accountNumber?: string;
+    consumerName?: string;
+    classification?: string;
+    dueDate?: string;
+    readingDate?: string;
+    billingIssuedAt?: string;
+    isDisconnectionNoticeIssued?: boolean;
+  }
+>(
+  allReadings: T[],
+  accountNumberOrConsumer:
+    | string
+    | { accountNumber?: string | null; name?: string | null; consumerType?: string | null }
+    | null
+    | undefined,
+  fallbackClassification: 'Residential' | 'Commercial' | string = 'Residential',
+  referenceNowMs: number = Date.now()
+): CanonicalAccountDelinquencySummary<T> {
+  const accRaw =
+    typeof accountNumberOrConsumer === 'string'
+      ? accountNumberOrConsumer
+      : accountNumberOrConsumer?.accountNumber;
+  const consumerName =
+    typeof accountNumberOrConsumer === 'object' && accountNumberOrConsumer
+      ? accountNumberOrConsumer.name
+      : undefined;
+  const clsFallback =
+    (typeof accountNumberOrConsumer === 'object' && accountNumberOrConsumer?.consumerType) ||
+    fallbackClassification;
+
+  const normAcc = String(accRaw || '').replace(/^#/, '').trim().toUpperCase();
+  const issuedBills = (Array.isArray(allReadings) ? allReadings : []).filter((r) => {
+    if (!r || r.status === 'cancelled' || !isOfficialBillIssued(r as any)) return false;
+    if (!normAcc) return true;
+    const rAcc = String(r.accountNumber || '').replace(/^#/, '').trim().toUpperCase();
+    if (rAcc) return rAcc === normAcc;
+    return Boolean(
+      !rAcc &&
+        r.consumerName &&
+        consumerName &&
+        String(r.consumerName).toLowerCase() === String(consumerName).toLowerCase()
+    );
+  });
+
+  const paidBills: T[] = [];
+  const unpaidBills: T[] = [];
+  const partialBills: T[] = [];
+  const unpaidFullBills: T[] = [];
+  const overdueBills: T[] = [];
+
+  let maxDaysOverdue = 0;
+  let oldestDueDate: string | null = null;
+  let oldestDueTime = Infinity;
+  let overdueCycles = 0;
+  let hasPartialGoodwill = false;
+  let hasExplicitNoticeFlag = false;
+
+  for (const bill of issuedBills) {
+    const st = getCanonicalBillSettlement(
+      bill,
+      (bill.classification as string) || clsFallback,
+      referenceNowMs
+    );
+    if (!st.hasOutstandingBalance) {
+      paidBills.push(bill);
+      continue;
+    }
+
+    unpaidBills.push(bill);
+    if (st.isPartial) {
+      partialBills.push(bill);
+      hasPartialGoodwill = true;
+    } else {
+      unpaidFullBills.push(bill);
+    }
+
+    if (st.isOverdue) {
+      overdueBills.push(bill);
+      if (st.qualifiesAsOverdueCycle) {
+        overdueCycles += 1;
+      }
+      if (st.daysOverdue > maxDaysOverdue) {
+        maxDaysOverdue = st.daysOverdue;
+      }
+      if (st.dueDateObj && st.dueDateObj.getTime() < oldestDueTime) {
+        oldestDueTime = st.dueDateObj.getTime();
+        oldestDueDate = st.dueDateObj.toISOString().split('T')[0];
+      }
+      if (bill.isDisconnectionNoticeIssued === true) {
+        hasExplicitNoticeFlag = true;
+      }
+    }
+  }
+
+  const outstandingBalance = computeAccountOutstandingBalance(
+    issuedBills,
+    normAcc || undefined,
+    clsFallback
+  );
+
+  const hasGenuineOutstanding = outstandingBalance > 0.01 && unpaidBills.length > 0;
+  const hasOverdueWarning = hasGenuineOutstanding && overdueBills.length > 0;
+  const isGracePeriodNoticeEligible =
+    outstandingBalance > 0.5 &&
+    !hasPartialGoodwill &&
+    overdueBills.length > 0 &&
+    (overdueCycles >= 2 ||
+      (maxDaysOverdue >= 60 && overdueBills.length >= 2) ||
+      hasExplicitNoticeFlag);
+  const isCriticalDisconnectionEligible =
+    outstandingBalance > 0.5 &&
+    !hasPartialGoodwill &&
+    overdueBills.length > 0 &&
+    (overdueCycles >= 3 || maxDaysOverdue >= 90);
+
+  return {
+    issuedBills,
+    unpaidBills,
+    paidBills,
+    partialBills,
+    unpaidFullBills,
+    overdueBills,
+    outstandingBalance,
+    unpaidCycles: unpaidFullBills.length,
+    overdueCycles,
+    maxDaysOverdue,
+    oldestDueDate,
+    hasPartialGoodwill,
+    hasOverdueWarning,
+    isGracePeriodNoticeEligible,
+    isCriticalDisconnectionEligible,
   };
 }
 
@@ -1097,7 +1411,9 @@ export function sanitizeMultiBillDuplicateArrears<T extends Record<string, any>>
         : Math.round(priorUnpaidArrears * 100) / 100;
 
       const grossTotal = Math.round((basic + fTax + effectiveArrears) * 100) / 100;
-      const isNowCleared = item.paymentStatus === 'paid' || (grossTotal > 0 && grossTotal - paidSoFar <= 0.01);
+      const isZeroBalance = grossTotal <= 0.01;
+      const isNowCleared =
+        item.paymentStatus === 'paid' || isZeroBalance || grossTotal - paidSoFar <= 0.01;
       const rem = isNowCleared ? 0 : Math.max(0, Math.round((grossTotal - paidSoFar) * 100) / 100);
       const pen =
         typeof item.penaltyAmount === 'number' && !Number.isNaN(item.penaltyAmount)
@@ -1111,9 +1427,10 @@ export function sanitizeMultiBillDuplicateArrears<T extends Record<string, any>>
         franchiseTax: fTax,
         totalAmount: grossTotal,
         amountAfterDueDate: Math.round((grossTotal + pen) * 100) / 100,
-        paidAmount: isNowCleared ? Math.max(paidSoFar, grossTotal) : paidSoFar,
+        paidAmount: isNowCleared ? (isZeroBalance ? paidSoFar : Math.max(paidSoFar, grossTotal)) : paidSoFar,
         remainingBalance: rem,
         paymentStatus: isNowCleared ? 'paid' : paidSoFar > 0 ? 'partial' : item.paymentStatus || 'unpaid',
+        ...(isNowCleared ? { isDisconnectionNoticeIssued: false } : {}),
       });
     }
   });
@@ -1483,11 +1800,13 @@ export function mergeReadingRecordCanonical<T extends Record<string, any>>(prev:
       : calculateLatePenalty(basicCharge);
   const amountAfterDueDate = Math.round((mergedTotalAmount + penaltyAmount) * 100) / 100;
 
+  const isZeroMerged = mergedTotalAmount <= 0.01;
   const isPaid =
     prev.paymentStatus === 'paid' ||
     incoming.paymentStatus === 'paid' ||
-    (mergedTotalAmount > 0 && mergedTotalAmount - maxPaid <= 0.01);
-  const effectivePaid = isPaid ? Math.max(maxPaid, mergedTotalAmount) : maxPaid;
+    isZeroMerged ||
+    mergedTotalAmount - maxPaid <= 0.01;
+  const effectivePaid = isPaid ? (isZeroMerged ? maxPaid : Math.max(maxPaid, mergedTotalAmount)) : maxPaid;
   const isPartial =
     !isPaid &&
     (effectivePaid > 0 || prev.paymentStatus === 'partial' || incoming.paymentStatus === 'partial');
@@ -1525,6 +1844,7 @@ export function mergeReadingRecordCanonical<T extends Record<string, any>>(prev:
     paymentStatus: isPaid ? 'paid' : isPartial ? 'partial' : incoming.paymentStatus || prev.paymentStatus || 'unpaid',
     paidAmount: effectivePaid > 0 ? effectivePaid : prev.paidAmount ?? incoming.paidAmount,
     remainingBalance: computedRemaining,
+    ...(isPaid ? { isDisconnectionNoticeIssued: false } : {}),
     orNumber: paymentPrimary.orNumber || paymentSecondary.orNumber,
     paymentReference: paymentPrimary.paymentReference || paymentSecondary.paymentReference,
     paymentDate: paymentPrimary.paymentDate || paymentSecondary.paymentDate,

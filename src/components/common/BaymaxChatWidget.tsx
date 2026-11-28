@@ -47,6 +47,7 @@ import {
   clearStoredChatHistory,
   sendBaymaxChatMessage
 } from '../../services/aiChatService';
+import { getCanonicalBillSettlement } from '../../utils/tariffCalculator';
 
 interface BaymaxChatWidgetProps {
   mode: ChatPortalType;
@@ -434,7 +435,7 @@ I provide operational assistance in **English, Tagalog, and Bisaya** for billing
       contextData.status = consumer.status;
       contextData.outstandingBalance = consumer.outstandingBalance || 0;
       contextData.unpaidCount = Array.isArray(bills)
-        ? bills.filter((b) => b.paymentStatus !== 'paid').length
+        ? bills.filter((b) => getCanonicalBillSettlement(b, b.classification || consumer.consumerType).hasOutstandingBalance).length
         : 0;
     } else if (!isConsumer) {
       contextData.adminName = adminUser?.name || 'Administrator';
