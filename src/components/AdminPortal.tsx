@@ -5341,7 +5341,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                     if (pendingConsumersCount > 0) setConsumerStatusFilter('pending_approval');
                   }}
                   className={`bg-white border hover:shadow-md rounded-2xl p-5 shadow-sm flex items-center justify-between text-left transition-all cursor-pointer group ${
-                    pendingConsumersCount > 0 ? 'border-amber-300 ring-1 ring-amber-300/40 bg-amber-50/20' : 'border-slate-200 hover:border-blue-400'
+                    pendingConsumersCount > 0 ? 'border-amber-500/40 ring-1 ring-amber-400/20 bg-amber-950/25' : 'border-slate-200 hover:border-blue-400'
                   }`}
                   title="View Consumers Directory"
                 >
@@ -5371,7 +5371,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                     setAnnouncementsSubTab('customer_service');
                   }}
                   className={`bg-white border hover:shadow-md rounded-2xl p-5 shadow-sm flex items-center justify-between text-left transition-all cursor-pointer group ${
-                    pendingReportsCount > 0 ? 'border-rose-300 ring-1 ring-rose-300/40 bg-rose-50/20' : 'border-slate-200 hover:border-rose-400'
+                    pendingReportsCount > 0 ? 'border-rose-500/40 ring-1 ring-rose-400/20 bg-rose-950/25' : 'border-slate-200 hover:border-rose-400'
                   }`}
                   title="View Customer Service & Inquiries"
                 >

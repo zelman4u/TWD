@@ -161,7 +161,7 @@ export default function WaterConsumptionTrendChart({ data }: WaterConsumptionTre
       </div>
 
       {/* KPI Metric Strip */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 bg-slate-50/80 p-3.5 rounded-2xl border border-slate-100 text-xs">
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 bg-[#0E1626] p-3.5 rounded-2xl border border-[#223147] text-xs">
         <div>
           <span className="text-[10px] text-slate-500 font-bold uppercase tracking-wider block">Cumulative Consumption</span>
           <span className="text-base font-black text-slate-900 font-mono">{totalVolume.toLocaleString()} m³</span>
@@ -203,11 +203,11 @@ export default function WaterConsumptionTrendChart({ data }: WaterConsumptionTre
                   <stop offset="95%" stopColor="#10b981" stopOpacity={0.0} />
                 </linearGradient>
               </defs>
-              <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+              <CartesianGrid strokeDasharray="3 3" stroke="#1E2D44" vertical={false} />
               <XAxis 
                 dataKey="period" 
-                tick={{ fill: '#64748b', fontSize: 11, fontWeight: 600 }}
-                axisLine={{ stroke: '#cbd5e1' }}
+                tick={{ fill: '#94A3B8', fontSize: 11, fontWeight: 600 }}
+                axisLine={{ stroke: '#273852' }}
                 tickLine={false}
               />
               <YAxis 
@@ -283,11 +283,11 @@ export default function WaterConsumptionTrendChart({ data }: WaterConsumptionTre
             </AreaChart>
           ) : (
             <BarChart data={data} margin={{ top: 10, right: 10, left: -10, bottom: 0 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+              <CartesianGrid strokeDasharray="3 3" stroke="#1E2D44" vertical={false} />
               <XAxis 
                 dataKey="period" 
-                tick={{ fill: '#64748b', fontSize: 11, fontWeight: 600 }}
-                axisLine={{ stroke: '#cbd5e1' }}
+                tick={{ fill: '#94A3B8', fontSize: 11, fontWeight: 600 }}
+                axisLine={{ stroke: '#273852' }}
                 tickLine={false}
               />
               <YAxis 

@@ -137,11 +137,11 @@ export default function BarangayConsumptionChart({ data }: BarangayConsumptionCh
       <div className="h-72 w-full pt-2">
         <ResponsiveContainer width="100%" height="100%">
           <BarChart data={sortedData} margin={{ top: 10, right: 10, left: -10, bottom: 25 }}>
-            <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+            <CartesianGrid strokeDasharray="3 3" stroke="#1E2D44" vertical={false} />
             <XAxis 
               dataKey="barangayName" 
-              tick={{ fill: '#64748b', fontSize: 10, fontWeight: 600 }}
-              axisLine={{ stroke: '#cbd5e1' }}
+              tick={{ fill: '#94A3B8', fontSize: 10, fontWeight: 600 }}
+              axisLine={{ stroke: '#273852' }}
               tickLine={false}
               angle={-25}
               textAnchor="end"
