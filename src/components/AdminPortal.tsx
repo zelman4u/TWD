@@ -73,7 +73,8 @@ import {
   Smartphone,
   Bell,
   Wrench,
-  ArrowLeft
+  ArrowLeft,
+  Settings
 } from 'lucide-react';
 import { mockDb } from '../mockDb';
 import { User, Barangay, Consumer, MeterReader, WaterMeter, MeterReading, RouteAssignment, Announcement, AuditLog, ConsumerReport, WaterMeterInstallationRequest, MobileBridgeStatus } from '../types';
@@ -196,7 +197,8 @@ import {
 } from '../utils/odometer';
 
 const SYSTEM_SITE_URL = (
-  (import.meta as any).env?.VITE_SYSTEM_SITE_URL || 'https://twd-6pqd.onrender.com'
+  (import.meta as any).env?.VITE_SYSTEM_SITE_URL ||
+  (typeof window !== 'undefined' ? window.location.origin : 'https://twd-6pqd.onrender.com')
 ).replace(/\/+$/, '');
 
 const rawViteMobileTerminalUrl = (
@@ -210,7 +212,8 @@ const MOBILE_FIELD_TERMINAL_URL =
 
 const IS_HOSTED_ON_SYSTEM_SITE =
   typeof window !== 'undefined' &&
-  window.location.hostname.toLowerCase() === 'twd-6pqd.onrender.com';
+  (window.location.origin.replace(/\/+$/, '').toLowerCase() === SYSTEM_SITE_URL.toLowerCase() ||
+    window.location.hostname.toLowerCase() === 'twd-6pqd.onrender.com');
 
 function resolveReaderAssignedRoutes(r: any): string[] {
   const collected: string[] = [];
@@ -327,10 +330,9 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
     | 'readings'
     | 'meters'
     | 'readers'
-    | 'staff'
     | 'barangays'
     | 'announcements'
-    | 'profile'
+    | 'settings'
   >('dashboard');
 
   // Announcements Module Sub-Tab Switcher: 'bulletin' (Public Advisories) vs 'customer_service' (Customer Inquiries)
@@ -399,13 +401,17 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
           ? { title: 'Loading Meter Installation Requests & Activations...', subtitle: 'Querying connection application workflows, assigned meter tags, and field inspections' }
           : { title: 'Loading Mechanical Water Meters Inventory...', subtitle: 'Syncing hardware serial registry, installation logs, and meter statuses' };
       case 'readers': return { title: 'Fetching Meter Readers & Route Registry...', subtitle: 'Loading field technician rosters, credentials, and geographic assignments' };
-      case 'staff': return { title: 'Loading Staff & Permissions Directory...', subtitle: 'Verifying administrative access privileges and system security roles' };
       case 'barangays': return { title: 'Loading Service Area Zones...', subtitle: 'Fetching barangay zone schedules, assigned inspectors, and tariff parameters' };
       case 'announcements': 
         return announcementsSubTab === 'customer_service'
           ? { title: 'Loading Customer Service Inquiries...', subtitle: 'Synchronizing water leak reports, customer service inquiries, and reply threads' }
           : { title: 'Retrieving Public Advisories & Notices...', subtitle: 'Fetching emergency broadcasts, maintenance schedules, and district bulletins' };
-      case 'profile': return { title: 'Loading Administrator Settings...', subtitle: 'Retrieving municipal profile configuration and security preferences' };
+      case 'settings':
+        return settingsSubTab === 'users'
+          ? { title: 'Loading Staff & Permissions Directory...', subtitle: 'Verifying administrative access privileges and system security roles' }
+          : settingsSubTab === 'tariff'
+            ? { title: 'Loading Water Tariff Rate Engine...', subtitle: 'Retrieving official rate schedules, franchise tax, and surcharge rules' }
+            : { title: 'Loading Administrator Settings...', subtitle: 'Retrieving municipal profile configuration and security preferences' };
       default: return { title: 'Fetching data from Tagoloan Water District...', subtitle: 'Synchronizing records with municipal database' };
     }
   };
@@ -568,8 +574,8 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
   const [rejectingReadingId, setRejectingReadingId] = useState<string | null>(null);
   const [rejectReason, setRejectReason] = useState<string>('');
 
-  // 10. Staff Module Sub-Navigation & Dynamic Tariff State
-  const [staffSubTab, setStaffSubTab] = useState<'users' | 'tariff'>('users');
+  // 10. Unified Settings Module Sub-Navigation & Dynamic Tariff State
+  const [settingsSubTab, setSettingsSubTab] = useState<'profile' | 'users' | 'tariff'>('profile');
   const [activeTariff, setActiveTariff] = useState<WaterTariffConfig>(() => getActiveTariffConfig());
 
   // CSV Export helper
@@ -1605,6 +1611,47 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
               };
               currentLocal.unshift(newReadingRecord);
               hasReadingChanges = true;
+            } else {
+              const existingRec = currentLocal[existsIdx];
+              const existingRawStatus = String(existingRec.status || '').trim().toLowerCase();
+              const isExistingPendingLike =
+                existingRawStatus === 'pending' ||
+                existingRawStatus === 'flagged_abnormal' ||
+                existingRawStatus === 'pending_approval';
+              const nextStatus =
+                existingRec.status === 'cancelled'
+                  ? 'cancelled'
+                  : mappedStatus === 'verified'
+                    ? 'verified'
+                    : isExistingPendingLike
+                      ? mappedStatus
+                      : existingRec.status;
+              const photo = ar.photoUrl || ar.imageUrl || ar.meterImageUrl || '';
+              const nextReaderName = existingRec.meterReaderName || ar.readerName || ar.meterReaderName || 'Field Meter Officer';
+              const nextImg = existingRec.imageUrl || photo;
+              const nextMeterImg = existingRec.meterImageUrl || photo || nextImg;
+              if (
+                existingRec.status !== nextStatus ||
+                (nextReaderName && existingRec.meterReaderName !== nextReaderName) ||
+                (nextImg && existingRec.imageUrl !== nextImg)
+              ) {
+                currentLocal[existsIdx] = {
+                  ...existingRec,
+                  status: nextStatus,
+                  meterReaderName: nextReaderName,
+                  imageUrl: nextImg,
+                  meterImageUrl: nextMeterImg,
+                  ...(hasHighUsageOrConditionAlert && !isExistingPendingLike
+                    ? {}
+                    : hasHighUsageOrConditionAlert
+                      ? {
+                          isAnomaly: true,
+                          anomalyReason: existingRec.anomalyReason || ar.anomalyReason || 'High Usage / Condition Alert — Verify',
+                        }
+                      : {}),
+                };
+                hasReadingChanges = true;
+              }
             }
           });
 
@@ -1809,7 +1856,8 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
             : incomingIds.some((id: string) => !existingReadIds.has(id));
 
         if (incomingReads.length > 0) {
-          mockDb.mergeExternalReadings(incomingReads);
+          const mergedReads = mockDb.mergeExternalReadings(incomingReads);
+          applyIfChanged(setReadings, [...mergedReads]);
         }
         if (hasGenuineNewReadings) {
           const batchKey =
@@ -4610,10 +4658,12 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
   const pendingConsumersCount = pendingConsumersList.length;
   const completedReadingsCount = readings.filter(r => r.status === 'verified').length;
   const pendingReadingsCount = readings.filter(
-    r => r.status === 'pending' && Number(r.consumption || 0) < 20
+    r => (r.status === 'pending' || (r.status as string) === 'pending_approval') && Number(r.consumption || 0) < 20
   ).length;
   const flaggedAbnormalCount = readings.filter(
-    r => r.status === 'flagged_abnormal' || (r.status === 'pending' && Number(r.consumption || 0) >= 20)
+    r =>
+      r.status === 'flagged_abnormal' ||
+      ((r.status === 'pending' || (r.status as string) === 'pending_approval') && Number(r.consumption || 0) >= 20)
   ).length;
   const pendingReportsCount = reports.filter(r => r.status === 'pending' || r.hasUnreadConsumerUpdate).length;
   const pendingInstallationsCount = installationRequests.filter(
@@ -4808,18 +4858,6 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
             <span>Meter Readers</span>
           </button>
 
-          {/* Staff Module */}
-          <button
-            id="admin-nav-staff"
-            onClick={() => handleTabChange('staff')}
-            className={`w-full flex items-center space-x-3 px-3.5 py-2.5 rounded-lg text-xs font-bold uppercase tracking-wider transition text-left cursor-pointer ${
-              activeTab === 'staff' ? 'bg-blue-600 text-white shadow-md' : 'hover:text-white hover:bg-slate-800/50 text-slate-400'
-            }`}
-          >
-            <UserPlus className="h-4 w-4 shrink-0 text-rose-400" />
-            <span>Staff</span>
-          </button>
-
           {/* Barangays Module */}
           <button
             id="admin-nav-barangays"
@@ -4851,16 +4889,16 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
             )}
           </button>
 
-          {/* Profile Module */}
+          {/* Unified Settings Module (Profile, Staff & Water Tariff Rates) */}
           <button
-            id="admin-nav-profile"
-            onClick={() => handleTabChange('profile')}
+            id="admin-nav-settings"
+            onClick={() => handleTabChange('settings')}
             className={`w-full flex items-center space-x-3 px-3.5 py-2.5 rounded-lg text-xs font-bold uppercase tracking-wider transition text-left cursor-pointer ${
-              activeTab === 'profile' ? 'bg-blue-600 text-white shadow-md' : 'hover:text-white hover:bg-slate-800/50 text-slate-400'
+              activeTab === 'settings' ? 'bg-blue-600 text-white shadow-md' : 'hover:text-white hover:bg-slate-800/50 text-slate-400'
             }`}
           >
-            <Building className="h-4 w-4 shrink-0 text-slate-300" />
-            <span>Profile</span>
+            <Settings className="h-4 w-4 shrink-0 text-slate-300" />
+            <span>Settings</span>
           </button>
         </nav>
       </div>
@@ -4933,14 +4971,19 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                     : 'Water Meters Master Inventory'
                 )}
                 {activeTab === 'readers' && 'Meter Readers Field Staff Registry'}
-                {activeTab === 'staff' && 'Admin User Staff & Permissions'}
                 {activeTab === 'barangays' && 'Barangays & Service Area Zones'}
                 {activeTab === 'announcements' && (
                   announcementsSubTab === 'customer_service'
                     ? 'Customer Service & Consumer Inquiries'
                     : 'Public Advisories & Bulletin Announcements'
                 )}
-                {activeTab === 'profile' && 'Administrator Profile & Settings'}
+                {activeTab === 'settings' && (
+                  settingsSubTab === 'users'
+                    ? 'Settings — Staff Directory & Access Permissions'
+                    : settingsSubTab === 'tariff'
+                      ? 'Settings — Water Tariff Rates & Price Hike'
+                      : 'Settings — Administrator & District Profile'
+                )}
               </h2>
               <p className="text-[10px] sm:text-[11px] text-slate-500 truncate">Tagoloan Water District Municipal Digitalization Desk</p>
             </div>
@@ -5585,7 +5628,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                   <div className="flex items-center space-x-3 shrink-0">
                     <div className="bg-slate-950 border border-slate-800 px-4 py-2.5 rounded-xl text-center shadow-inner">
                       <span className="text-xl sm:text-2xl font-black text-amber-400 block leading-tight font-mono">
-                        {readings.filter(r => r.status === 'pending' || r.status === 'flagged_abnormal').length}
+                        {readings.filter(r => r.status === 'pending' || r.status === 'flagged_abnormal' || (r.status as string) === 'pending_approval').length}
                       </span>
                       <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider">Pending Approvals</span>
                     </div>
@@ -5663,7 +5706,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                 >
                   <span>Pending Verification</span>
                   <span className="bg-amber-950/80 text-amber-300 border border-amber-800/80 text-[11px] font-semibold px-2 py-0.5 rounded-full font-mono">
-                    {readings.filter(r => r.status === 'pending' || r.status === 'flagged_abnormal').length}
+                    {readings.filter(r => r.status === 'pending' || r.status === 'flagged_abnormal' || (r.status as string) === 'pending_approval').length}
                   </span>
                 </button>
 
@@ -5677,7 +5720,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                 >
                   <span>Approval History</span>
                   <span className="bg-slate-800 text-slate-300 border border-slate-750 text-[11px] font-semibold px-2 py-0.5 rounded-full font-mono">
-                    {readings.filter(r => r.status !== 'pending' && r.status !== 'flagged_abnormal').length}
+                    {readings.filter(r => r.status !== 'pending' && r.status !== 'flagged_abnormal' && (r.status as string) !== 'pending_approval').length}
                   </span>
                 </button>
               </div>
@@ -5687,7 +5730,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                 <>
                   {/* Search, Reader Filter, and Summary bar for pending items */}
                   {(() => {
-                    const pendingList = readings.filter(r => r.status === 'pending' || r.status === 'flagged_abnormal');
+                    const pendingList = readings.filter(r => r.status === 'pending' || r.status === 'flagged_abnormal' || (r.status as string) === 'pending_approval');
                     const distinctReaders: string[] = Array.from(
                       new Set<string>(
                         pendingList.map(r => (r.meterReaderName && r.meterReaderName.trim()) ? r.meterReaderName.trim() : 'Field Reader')
@@ -5788,7 +5831,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                   })()}
 
                   {(() => {
-                    const pendingList = readings.filter(r => r.status === 'pending' || r.status === 'flagged_abnormal');
+                    const pendingList = readings.filter(r => r.status === 'pending' || r.status === 'flagged_abnormal' || (r.status as string) === 'pending_approval');
                     const filteredPending = pendingList.filter(r => {
                       const rName = (r.meterReaderName && r.meterReaderName.trim()) ? r.meterReaderName.trim() : 'Field Reader';
                       if (selectedPendingReaderFilter !== 'all' && rName !== selectedPendingReaderFilter) {
@@ -9133,8 +9176,8 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                   <button 
                     type="button"
                     onClick={() => {
-                      setActiveTab('staff');
-                      setStaffSubTab('tariff');
+                      setActiveTab('settings');
+                      setSettingsSubTab('tariff');
                     }}
                     className="px-4 py-2.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold transition flex items-center space-x-2 shadow-xs cursor-pointer"
                     title="Set or change water rate price hikes on meter readings"
@@ -11250,17 +11293,30 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
             </div>
           )}
 
-          {/* 10. STAFF MODULE */}
-          {activeTab === 'staff' && (
-            <div className="space-y-6 animate-fade-in" id="staff-tab">
-              {/* Staff Module Sub-Navigation */}
+          {/* 10. UNIFIED SETTINGS MODULE (ADMINISTRATOR PROFILE, STAFF & TARIFF RATES) */}
+          {activeTab === 'settings' && (
+            <div className="space-y-6 animate-fade-in" id="settings-tab">
+              {/* Settings Module Sub-Navigation */}
               <div className="flex flex-wrap items-center justify-between gap-4 pb-2 border-b border-slate-200">
-                <div className="flex space-x-2 overflow-x-auto scrollbar-none">
+                <div className="flex flex-wrap gap-2 overflow-x-auto scrollbar-none">
                   <button
                     type="button"
-                    onClick={() => setStaffSubTab('users')}
+                    onClick={() => setSettingsSubTab('profile')}
                     className={`px-4 py-2.5 rounded-none text-xs font-black uppercase tracking-wider transition flex items-center space-x-2 border cursor-pointer ${
-                      staffSubTab === 'users'
+                      settingsSubTab === 'profile'
+                        ? 'bg-slate-900 text-white border-slate-900 shadow'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    <Building className="h-4 w-4 shrink-0 text-sky-400" />
+                    <span>Admin Profile & District</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setSettingsSubTab('users')}
+                    className={`px-4 py-2.5 rounded-none text-xs font-black uppercase tracking-wider transition flex items-center space-x-2 border cursor-pointer ${
+                      settingsSubTab === 'users'
                         ? 'bg-slate-900 text-white border-slate-900 shadow'
                         : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
                     }`}
@@ -11274,9 +11330,9 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
 
                   <button
                     type="button"
-                    onClick={() => setStaffSubTab('tariff')}
+                    onClick={() => setSettingsSubTab('tariff')}
                     className={`px-4 py-2.5 rounded-none text-xs font-black uppercase tracking-wider transition flex items-center space-x-2 border cursor-pointer ${
-                      staffSubTab === 'tariff'
+                      settingsSubTab === 'tariff'
                         ? 'bg-blue-600 text-white border-blue-600 shadow-md ring-2 ring-blue-400/30'
                         : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
                     }`}
@@ -11290,8 +11346,105 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                 </div>
               </div>
 
-              {/* VIEW 1: STAFF DIRECTORY */}
-              {staffSubTab === 'users' && (
+              {/* VIEW 1: ADMINISTRATOR PROFILE & DISTRICT SETTINGS */}
+              {settingsSubTab === 'profile' && (
+                <div className="space-y-6">
+                  <div className="bg-white border border-slate-200 rounded-3xl p-8 max-w-3xl shadow-sm space-y-6">
+                    <div className="border-b border-slate-100 pb-4">
+                      <h3 className="text-base font-black text-slate-900 uppercase">Administrator Profile Settings</h3>
+                      <p className="text-xs text-slate-500 mt-0.5">Manage your administrative credentials and security options.</p>
+                    </div>
+
+                    {profileSaveSuccess && (
+                      <div className="bg-emerald-100 text-emerald-800 p-4 rounded-2xl text-xs font-bold flex items-center space-x-2">
+                        <CheckCircle className="h-4 w-4 text-emerald-600" />
+                        <span>Profile preferences successfully updated!</span>
+                      </div>
+                    )}
+
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        handleSaveAdminProfile();
+                      }}
+                      className="space-y-4"
+                    >
+                      <div className="space-y-4">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                          <div>
+                            <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1.5">Administrator Name</label>
+                            <input
+                              type="text"
+                              autoComplete="name"
+                              value={adminProfile.name}
+                              onChange={(e) => setAdminProfile({ ...adminProfile, name: e.target.value })}
+                              className="w-full bg-slate-50 border border-slate-200 rounded-xl py-2.5 px-3.5 text-xs text-slate-800 font-bold"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1.5">Email Address</label>
+                            <input
+                              type="email"
+                              autoComplete="username"
+                              value={adminProfile.email}
+                              onChange={(e) => setAdminProfile({ ...adminProfile, email: e.target.value })}
+                              className="w-full bg-slate-50 border border-slate-200 rounded-xl py-2.5 px-3.5 text-xs text-slate-800 font-medium"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="border-t border-slate-100 pt-4 space-y-3">
+                          <h4 className="text-xs font-black uppercase text-slate-800">Change Password Security</h4>
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                            <input
+                              type="password"
+                              autoComplete="current-password"
+                              placeholder="Current Password"
+                              value={adminProfile.currentPassword}
+                              onChange={(e) => setAdminProfile({ ...adminProfile, currentPassword: e.target.value })}
+                              className="bg-slate-50 border border-slate-200 rounded-xl py-2 px-3 text-xs"
+                            />
+                            <input
+                              type="password"
+                              autoComplete="new-password"
+                              placeholder="New Password"
+                              value={adminProfile.newPassword}
+                              onChange={(e) => setAdminProfile({ ...adminProfile, newPassword: e.target.value })}
+                              className="bg-slate-50 border border-slate-200 rounded-xl py-2 px-3 text-xs"
+                            />
+                            <input
+                              type="password"
+                              autoComplete="new-password"
+                              placeholder="Confirm Password"
+                              value={adminProfile.confirmPassword}
+                              onChange={(e) => setAdminProfile({ ...adminProfile, confirmPassword: e.target.value })}
+                              className="bg-slate-50 border border-slate-200 rounded-xl py-2 px-3 text-xs"
+                            />
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex justify-end pt-4 border-t border-slate-100">
+                        <button
+                          type="submit"
+                          className="px-6 py-3 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs uppercase tracking-wider transition shadow-md flex items-center space-x-2 cursor-pointer"
+                        >
+                          <ShieldCheck className="h-4 w-4" />
+                          <span>Save Profile Changes</span>
+                        </button>
+                      </div>
+                    </form>
+                  </div>
+
+                  {/* Official District Profile, Mission, Vision, Core Values & Staffing Structure */}
+                  <div className="pt-4">
+                    <DistrictProfileSection id="admin-district-profile" isDarkTheme={true} />
+                  </div>
+                </div>
+              )}
+
+              {/* VIEW 2: STAFF DIRECTORY */}
+              {settingsSubTab === 'users' && (
                 <div className="space-y-6">
                   {/* Quick Tariff Summary Banner */}
                   <div className="bg-gradient-to-r from-blue-900 via-indigo-950 to-slate-900 text-white p-5 rounded-3xl border border-blue-800/80 shadow-md flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
@@ -11315,7 +11468,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                     </div>
 
                     <button
-                      onClick={() => setStaffSubTab('tariff')}
+                      onClick={() => setSettingsSubTab('tariff')}
                       className="px-4 py-2.5 bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs rounded-xl transition flex items-center space-x-2 shadow-md cursor-pointer shrink-0"
                     >
                       <TrendingUp className="h-4 w-4" />
@@ -11443,8 +11596,8 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                 </div>
               )}
 
-              {/* VIEW 2: TARIFF RATES & PRICE HIKE MANAGER */}
-              {staffSubTab === 'tariff' && (
+              {/* VIEW 3: TARIFF RATES & PRICE HIKE MANAGER */}
+              {settingsSubTab === 'tariff' && (
                 <TariffRateManager
                   currentUser={currentUser}
                   consumers={consumers}
@@ -11709,102 +11862,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
             );
           })()}
 
-          {/* 13. PROFILE MODULE */}
-          {activeTab === 'profile' && (
-            <div className="space-y-6 animate-fade-in" id="profile-tab">
-              <div className="bg-white border border-slate-200 rounded-3xl p-8 max-w-3xl shadow-sm space-y-6">
-                <div className="border-b border-slate-100 pb-4">
-                  <h3 className="text-base font-black text-slate-900 uppercase">Administrator Profile Settings</h3>
-                  <p className="text-xs text-slate-500 mt-0.5">Manage your administrative credentials and security options.</p>
-                </div>
 
-                {profileSaveSuccess && (
-                  <div className="bg-emerald-100 text-emerald-800 p-4 rounded-2xl text-xs font-bold flex items-center space-x-2">
-                    <CheckCircle className="h-4 w-4 text-emerald-600" />
-                    <span>Profile preferences successfully updated!</span>
-                  </div>
-                )}
-
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    handleSaveAdminProfile();
-                  }}
-                  className="space-y-4"
-                >
-                  <div className="space-y-4">
-                    <div className="grid grid-cols-2 gap-4">
-                      <div>
-                        <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1.5">Administrator Name</label>
-                        <input
-                          type="text"
-                          autoComplete="name"
-                          value={adminProfile.name}
-                          onChange={(e) => setAdminProfile({ ...adminProfile, name: e.target.value })}
-                          className="w-full bg-slate-50 border border-slate-200 rounded-xl py-2.5 px-3.5 text-xs text-slate-800 font-bold"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1.5">Email Address</label>
-                        <input
-                          type="email"
-                          autoComplete="username"
-                          value={adminProfile.email}
-                          onChange={(e) => setAdminProfile({ ...adminProfile, email: e.target.value })}
-                          className="w-full bg-slate-50 border border-slate-200 rounded-xl py-2.5 px-3.5 text-xs text-slate-800 font-medium"
-                        />
-                      </div>
-                    </div>
-
-                    <div className="border-t border-slate-100 pt-4 space-y-3">
-                      <h4 className="text-xs font-black uppercase text-slate-800">Change Password Security</h4>
-                      <div className="grid grid-cols-3 gap-3">
-                        <input
-                          type="password"
-                          autoComplete="current-password"
-                          placeholder="Current Password"
-                          value={adminProfile.currentPassword}
-                          onChange={(e) => setAdminProfile({ ...adminProfile, currentPassword: e.target.value })}
-                          className="bg-slate-50 border border-slate-200 rounded-xl py-2 px-3 text-xs"
-                        />
-                        <input
-                          type="password"
-                          autoComplete="new-password"
-                          placeholder="New Password"
-                          value={adminProfile.newPassword}
-                          onChange={(e) => setAdminProfile({ ...adminProfile, newPassword: e.target.value })}
-                          className="bg-slate-50 border border-slate-200 rounded-xl py-2 px-3 text-xs"
-                        />
-                        <input
-                          type="password"
-                          autoComplete="new-password"
-                          placeholder="Confirm Password"
-                          value={adminProfile.confirmPassword}
-                          onChange={(e) => setAdminProfile({ ...adminProfile, confirmPassword: e.target.value })}
-                          className="bg-slate-50 border border-slate-200 rounded-xl py-2 px-3 text-xs"
-                        />
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="flex justify-end pt-4 border-t border-slate-100">
-                    <button
-                      type="submit"
-                      className="px-6 py-3 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs uppercase tracking-wider transition shadow-md flex items-center space-x-2"
-                    >
-                      <ShieldCheck className="h-4 w-4" />
-                      <span>Save Profile Changes</span>
-                    </button>
-                  </div>
-                </form>
-              </div>
-
-              {/* Official District Profile, Mission, Vision, Core Values & Staffing Structure */}
-              <div className="pt-4">
-                <DistrictProfileSection id="admin-district-profile" isDarkTheme={true} />
-              </div>
-            </div>
-          )}
           </>
           )}
 

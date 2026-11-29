@@ -549,10 +549,16 @@ export function normalizeReadingToOfficialBaseline<
     reading.isAnomaly ||
       (reading.meterCondition && reading.meterCondition.trim().toUpperCase() !== 'NORMAL')
   );
+  const baseNormalizedStatus =
+    (reading.status as string) === 'pending_approval'
+      ? 'pending'
+      : (reading.status as string) === 'approved'
+        ? 'verified'
+        : reading.status;
   const shouldFlagHighUsage =
-    (reading.status === 'pending' || reading.status === 'flagged_abnormal') &&
+    (baseNormalizedStatus === 'pending' || baseNormalizedStatus === 'flagged_abnormal') &&
     (m3 >= 20 || hasConditionAlert);
-  const resolvedUnbilledStatus = shouldFlagHighUsage ? 'flagged_abnormal' : reading.status;
+  const resolvedUnbilledStatus = shouldFlagHighUsage ? 'flagged_abnormal' : baseNormalizedStatus;
   const resolvedAnomalyReason = shouldFlagHighUsage
     ? reading.anomalyReason || 'High Usage / Condition Alert — Verify'
     : reading.anomalyReason;
@@ -632,6 +638,7 @@ export function normalizeReadingToOfficialBaseline<
 
     if (
       !needsAnomalyUpgrade &&
+      reading.status === resolvedUnbilledStatus &&
       reading.previousReading === prev &&
       reading.presentReading === curr &&
       reading.currentReading === curr &&
@@ -641,8 +648,9 @@ export function normalizeReadingToOfficialBaseline<
     }
     return {
       ...reading,
+      status: resolvedUnbilledStatus,
       ...(shouldFlagHighUsage
-        ? { status: resolvedUnbilledStatus, isAnomaly: true, anomalyReason: resolvedAnomalyReason }
+        ? { isAnomaly: true, anomalyReason: resolvedAnomalyReason }
         : {}),
       previousReading: prev,
       presentReading: curr,

@@ -3488,13 +3488,26 @@ function resolveConsumerBaselineServer(accountNumber?: string, meterNumber?: str
 }
 
 // 5. Mobile Reading Push: Submit Scanned Meter Reading to Approval Queue (POST /api/readings, POST /api/sync/push or POST /api/readings/submit)
-app.post(["/api/readings", "/api/sync/push", "/api/readings/submit", "/api/readings/upload"], (req, res) => {
+app.post(["/api/readings", "/api/sync/push", "/api/readings/submit", "/api/readings/upload", "/api/readings/push", "/api/mobile/readings"], (req, res) => {
+  const payload =
+    req.body && typeof req.body === "object"
+      ? (req.body.reading || req.body.data || req.body)
+      : {};
   const {
     id,
-    accountNumber,
-    meterNumber,
+    accountNumber: rawAccountNo,
+    accountNo,
+    acctNo,
+    consumerAccount,
+    meterNumber: rawMeterNo,
+    meterSerial,
+    meterSerialNumber,
     currentReading,
     presentReading,
+    meterReading,
+    dialReading,
+    present,
+    value,
     previousReading,
     readerId,
     readerName,
@@ -3502,21 +3515,36 @@ app.post(["/api/readings", "/api/sync/push", "/api/readings/submit", "/api/readi
     billingPeriod,
     readingDate,
     photoUrl,
+    dialPhotoUrl,
     coordinates,
     notes
-  } = req.body || {};
+  } = payload || {};
 
-  const rawCurr = currentReading !== undefined ? currentReading : presentReading;
-  if (!accountNumber || rawCurr === undefined) {
+  const inputMeter = rawMeterNo || meterSerial || meterSerialNumber;
+  const inputAccount = rawAccountNo || accountNo || acctNo || consumerAccount;
+  const rawCurr =
+    currentReading !== undefined
+      ? currentReading
+      : presentReading !== undefined
+        ? presentReading
+        : meterReading !== undefined
+          ? meterReading
+          : dialReading !== undefined
+            ? dialReading
+            : present !== undefined
+              ? present
+              : value;
+
+  if ((!inputAccount && !inputMeter) || rawCurr === undefined) {
     return res.status(400).json({
       success: false,
-      message: "Account number and present/current reading are mandatory."
+      message: "Account number (or meter number) and present/current reading are mandatory."
     });
   }
 
   // Find matching consumer
-  const cleanAcc = String(accountNumber || "").replace(/^#/, "").trim().toUpperCase();
-  const cleanMeter = String(meterNumber || "").trim().toUpperCase();
+  const cleanAcc = String(inputAccount || "").replace(/^#/, "").trim().toUpperCase();
+  const cleanMeter = String(inputMeter || "").trim().toUpperCase();
   const matchedConsumer = syncedConsumers.find(
     c =>
       (cleanAcc && String(c.accountNumber || "").replace(/^#/, "").trim().toUpperCase() === cleanAcc) ||
@@ -3524,8 +3552,8 @@ app.post(["/api/readings", "/api/sync/push", "/api/readings/submit", "/api/readi
   );
 
   const curr = normalizeOdometerServer(rawCurr);
-  const resolvedAcc = matchedConsumer ? matchedConsumer.accountNumber : accountNumber;
-  const resolvedMeter = meterNumber || (matchedConsumer ? matchedConsumer.meterNumber : "MT-TAG");
+  const resolvedAcc = inputAccount || (matchedConsumer ? matchedConsumer.accountNumber : "UNKNOWN");
+  const resolvedMeter = inputMeter || (matchedConsumer ? matchedConsumer.meterNumber : "MT-TAG");
   const baseline = resolveConsumerBaselineServer(resolvedAcc, resolvedMeter, id);
 
   let prev = previousReading !== undefined ? normalizeOdometerServer(previousReading) : baseline;
@@ -3535,21 +3563,29 @@ app.post(["/api/readings", "/api/sync/push", "/api/readings/submit", "/api/readi
   } else if (prev === 0 && baseline > 0 && curr >= baseline) {
     prev = baseline;
   }
-  const odo = computeOdometerServer(prev, curr, req.body?.consumption);
+  const odo = computeOdometerServer(prev, curr, payload?.consumption ?? req.body?.consumption);
   prev = odo.previousReading;
   const consumption = odo.consumption;
 
-  // Mint unique cycle ID so prior readings are NEVER overwritten when a new reading arrives
+  // Mint unique cycle ID so prior approved readings are NEVER overwritten when a new reading arrives
   let finalId = id ? String(id).trim() : "";
+  const existingCentralRec = finalId ? reconciledBillingRecords.get(finalId) : undefined;
   const existingApproved =
     finalId &&
     (pendingMobileReadings.some(r => r.id === finalId && r.status === "approved") ||
-      reconciledBillingRecords.has(finalId));
+      Boolean(
+        existingCentralRec &&
+          (existingCentralRec.isBillingIssued === true ||
+            existingCentralRec.status === "verified" ||
+            existingCentralRec.status === "approved" ||
+            existingCentralRec.paymentStatus === "paid" ||
+            existingCentralRec.paymentStatus === "partial")
+      ));
   if (!finalId || existingApproved) {
     finalId = `READ-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
   }
 
-  const rawCoords = coordinates || req.body?.gpsCoordinates || req.body?.gps;
+  const rawCoords = coordinates || payload?.gpsCoordinates || payload?.gps || req.body?.gpsCoordinates || req.body?.gps;
   const parsedCoords =
     rawCoords && typeof rawCoords === "object"
       ? {
@@ -3559,11 +3595,11 @@ app.post(["/api/readings", "/api/sync/push", "/api/readings/submit", "/api/readi
       : { latitude: 8.5372, longitude: 124.7523 };
 
   const resolvedReadingDate = readingDate || new Date().toISOString().split("T")[0];
-  const defaultPeriod = deriveBillingPeriodFromScheduleServer(resolvedReadingDate, req.body?.dueDate);
+  const defaultPeriod = deriveBillingPeriodFromScheduleServer(resolvedReadingDate, payload?.dueDate || req.body?.dueDate);
   const submission: MobileReadingSubmission = {
     id: finalId,
     accountNumber: resolvedAcc,
-    consumerName: matchedConsumer ? matchedConsumer.name : (req.body.consumerName || "Consumer Account"),
+    consumerName: matchedConsumer ? matchedConsumer.name : (payload?.consumerName || req.body?.consumerName || "Consumer Account"),
     meterNumber: resolvedMeter,
     billingPeriod: billingPeriod || defaultPeriod,
     readingDate: resolvedReadingDate,
@@ -3573,28 +3609,29 @@ app.post(["/api/readings", "/api/sync/push", "/api/readings/submit", "/api/readi
     consumption,
     readerId: readerId || "WDT-FIELD",
     readerName: readerName || "Field Meter Officer",
-    route: route || req.body?.barangay || (matchedConsumer ? matchedConsumer.barangay : "Poblacion"),
+    route: route || payload?.barangay || req.body?.barangay || (matchedConsumer ? matchedConsumer.barangay : "Poblacion"),
     status: "pending_approval",
-    photoUrl: photoUrl || "",
+    photoUrl: photoUrl || dialPhotoUrl || "",
     coordinates: parsedCoords,
     gpsAccuracy: typeof rawCoords?.accuracy === "number" ? rawCoords.accuracy : undefined,
-    meterCondition: req.body?.meterCondition || undefined,
-    ocrConfidence: typeof req.body?.ocrConfidence === "number" ? req.body.ocrConfidence : undefined,
+    meterCondition: payload?.meterCondition || req.body?.meterCondition || undefined,
+    ocrConfidence: typeof (payload?.ocrConfidence ?? req.body?.ocrConfidence) === "number" ? (payload?.ocrConfidence ?? req.body?.ocrConfidence) : undefined,
     isAnomaly:
-      typeof req.body?.isAnomaly === "boolean"
-        ? req.body.isAnomaly ||
+      typeof (payload?.isAnomaly ?? req.body?.isAnomaly) === "boolean"
+        ? (payload?.isAnomaly ?? req.body?.isAnomaly) ||
           consumption >= 20 ||
-          Boolean(req.body?.meterCondition && String(req.body.meterCondition).trim().toUpperCase() !== "NORMAL")
+          Boolean((payload?.meterCondition || req.body?.meterCondition) && String(payload?.meterCondition || req.body?.meterCondition).trim().toUpperCase() !== "NORMAL")
         : consumption >= 20 ||
-          Boolean(req.body?.meterCondition && String(req.body.meterCondition).trim().toUpperCase() !== "NORMAL"),
+          Boolean((payload?.meterCondition || req.body?.meterCondition) && String(payload?.meterCondition || req.body?.meterCondition).trim().toUpperCase() !== "NORMAL"),
     anomalyReason:
+      payload?.anomalyReason ||
       req.body?.anomalyReason ||
       (consumption >= 20 ||
-      Boolean(req.body?.meterCondition && String(req.body.meterCondition).trim().toUpperCase() !== "NORMAL")
+      Boolean((payload?.meterCondition || req.body?.meterCondition) && String(payload?.meterCondition || req.body?.meterCondition).trim().toUpperCase() !== "NORMAL")
         ? "High Usage / Condition Alert — Verify"
         : undefined),
     mobileSyncSource: "direct_push",
-    notes: notes || req.body?.remarks || "Scanned and submitted via Tagoloan Mobile Field App",
+    notes: notes || payload?.remarks || req.body?.remarks || "Scanned and submitted via Tagoloan Mobile Field App",
     submittedAt: new Date().toISOString()
   };
 
@@ -3632,8 +3669,10 @@ app.post(["/api/readings", "/api/sync/push", "/api/readings/submit", "/api/readi
 });
 
 // 5.1 Batch Sync Readings: Upload Queued Offline Readings (POST /api/readings/batch, /api/sync/batch)
-app.post(["/api/readings/batch", "/api/sync/batch", "/api/readings/bulk"], (req, res) => {
-  const readingsList = Array.isArray(req.body) ? req.body : (req.body?.readings || []);
+app.post(["/api/readings/batch", "/api/sync/batch", "/api/readings/bulk", "/api/mobile/readings/batch"], (req, res) => {
+  const readingsList = Array.isArray(req.body)
+    ? req.body
+    : (req.body?.readings || req.body?.data || req.body?.items || []);
 
   if (!readingsList || readingsList.length === 0) {
     return res.status(400).json({
@@ -3647,17 +3686,19 @@ app.post(["/api/readings/batch", "/api/sync/batch", "/api/readings/bulk"], (req,
 
   for (let batchIdx = 0; batchIdx < readingsList.length; batchIdx++) {
     const item = readingsList[batchIdx];
-    const cleanAcc = String(item.accountNumber || "").replace(/^#/, "").trim().toUpperCase();
-    const cleanMeter = String(item.meterNumber || item.meterSerialNumber || "").trim().toUpperCase();
+    const cleanAcc = String(item.accountNumber || item.accountNo || item.acctNo || item.consumerAccount || "").replace(/^#/, "").trim().toUpperCase();
+    const cleanMeter = String(item.meterNumber || item.meterSerialNumber || item.meterSerial || "").trim().toUpperCase();
     const matchedConsumer = syncedConsumers.find(
       c =>
         (cleanAcc && String(c.accountNumber || "").replace(/^#/, "").trim().toUpperCase() === cleanAcc) ||
         (cleanMeter && String(c.meterNumber || "").trim().toUpperCase() === cleanMeter)
     );
 
-    const resolvedAcc = item.accountNumber || (matchedConsumer ? matchedConsumer.accountNumber : "UNKNOWN");
-    const resolvedMeter = item.meterNumber || item.meterSerialNumber || (matchedConsumer ? matchedConsumer.meterNumber : "MT-TAG");
-    const curr = normalizeOdometerServer(item.currentReading ?? item.presentReading ?? 0);
+    const resolvedAcc = item.accountNumber || item.accountNo || (matchedConsumer ? matchedConsumer.accountNumber : "UNKNOWN");
+    const resolvedMeter = item.meterNumber || item.meterSerialNumber || item.meterSerial || (matchedConsumer ? matchedConsumer.meterNumber : "MT-TAG");
+    const curr = normalizeOdometerServer(
+      item.currentReading ?? item.presentReading ?? item.meterReading ?? item.dialReading ?? item.present ?? item.value ?? 0
+    );
 
     const accKey = String(resolvedAcc).replace(/^#/, "").trim().toUpperCase();
     const storedBaseline = resolveConsumerBaselineServer(resolvedAcc, resolvedMeter, item.id);
@@ -3675,10 +3716,18 @@ app.post(["/api/readings/batch", "/api/sync/batch", "/api/readings/bulk"], (req,
     }
 
     let finalId = item.id ? String(item.id).trim() : "";
+    const existingCentralRec = finalId ? reconciledBillingRecords.get(finalId) : undefined;
     const existingApproved =
       finalId &&
       (pendingMobileReadings.some(r => r.id === finalId && r.status === "approved") ||
-        reconciledBillingRecords.has(finalId));
+        Boolean(
+          existingCentralRec &&
+            (existingCentralRec.isBillingIssued === true ||
+              existingCentralRec.status === "verified" ||
+              existingCentralRec.status === "approved" ||
+              existingCentralRec.paymentStatus === "paid" ||
+              existingCentralRec.paymentStatus === "partial")
+        ));
     if (!finalId || existingApproved) {
       finalId = `READ-${Date.now()}-${batchIdx}-${Math.floor(1000 + Math.random() * 9000)}`;
     }
@@ -7585,135 +7634,203 @@ async function pullReadersFromMobileTerminal(): Promise<number> {
   }
 }
 
+function ingestMobileReadingRecordServer(
+  rr: any,
+  syncSource: MobileReadingSubmission["mobileSyncSource"] = "rest_pull"
+): { submission: MobileReadingSubmission | null; isNewPending: boolean; changed: boolean } {
+  if (!rr || (!rr.accountNumber && !rr.accountNo && !rr.meterNumber && !rr.meterSerial)) {
+    return { submission: null, isNewPending: false, changed: false };
+  }
+  const curr = normalizeOdometerServer(
+    rr.currentReading ?? rr.presentReading ?? rr.meterReading ?? rr.dialReading ?? 0
+  );
+  const rawAccVal = rr.accountNumber || rr.accountNo || rr.acctNo || "";
+  const rawDateVal = rr.readingDate ? String(rr.readingDate).split("T")[0] : "";
+  const rId = String(
+    rr.id || `MOB-${String(rawAccVal || rr.meterNumber || rr.meterSerial).trim()}-${rawDateVal || Date.now()}-${curr}`
+  ).trim();
+  const cleanAcc = String(rawAccVal).replace(/^#/, "").trim().toUpperCase();
+  const cleanMeter = String(rr.meterNumber || rr.meterSerial || rr.meterSerialNumber || "").trim().toUpperCase();
+
+  const matchedConsumer = syncedConsumers.find(
+    c =>
+      (cleanAcc && String(c.accountNumber || "").replace(/^#/, "").trim().toUpperCase() === cleanAcc) ||
+      (cleanMeter && String(c.meterNumber || "").trim().toUpperCase() === cleanMeter)
+  );
+
+  const resolvedAcc = matchedConsumer ? matchedConsumer.accountNumber : (cleanAcc || "UNKNOWN");
+  const resolvedMeter = cleanMeter || (matchedConsumer ? matchedConsumer.meterNumber : "MT-TAG");
+
+  const centralRec = reconciledBillingRecords.get(rId);
+  const alreadyBilledInCentral = Boolean(
+    centralRec &&
+      (centralRec.isBillingIssued === true ||
+        centralRec.status === "verified" ||
+        centralRec.status === "approved" ||
+        centralRec.paymentStatus === "paid" ||
+        centralRec.paymentStatus === "partial" ||
+        Number(centralRec.paidAmount || 0) > 0)
+  );
+  const existingIdx = pendingMobileReadings.findIndex(x => x.id === rId);
+  const alreadyApprovedInCentral =
+    alreadyBilledInCentral || (existingIdx >= 0 && pendingMobileReadings[existingIdx].status === "approved");
+  const alreadyRejectedInCentral =
+    existingIdx >= 0 && pendingMobileReadings[existingIdx].status === "rejected";
+
+  const remoteStatusRaw = String(rr.status || rr.syncStatus || "pending_approval").trim().toLowerCase();
+  if (alreadyApprovedInCentral && remoteStatusRaw !== "approved" && remoteStatusRaw !== "verified") {
+    forwardReadingDecisionToMobileTerminal(rId, "approve", "TWD Central Sync").catch(() => {});
+  }
+  if (alreadyRejectedInCentral && remoteStatusRaw !== "rejected") {
+    forwardReadingDecisionToMobileTerminal(
+      rId,
+      "reject",
+      "TWD Central Sync",
+      pendingMobileReadings[existingIdx]?.rejectionReason
+    ).catch(() => {});
+  }
+
+  if (existingIdx >= 0) {
+    const curExisting = pendingMobileReadings[existingIdx];
+    const incomingPhoto = rr.photoUrl || rr.dialPhotoUrl || rr.imageUrl || "";
+    const incomingCond = rr.meterCondition || curExisting.meterCondition;
+    const incomingNotes = rr.remarks || rr.notes || curExisting.notes;
+    let existingChanged = false;
+    if (curExisting.status === "pending_approval") {
+      if (incomingPhoto && !curExisting.photoUrl) {
+        curExisting.photoUrl = incomingPhoto;
+        existingChanged = true;
+      }
+      if (incomingCond && incomingCond !== curExisting.meterCondition) {
+        curExisting.meterCondition = incomingCond;
+        existingChanged = true;
+      }
+      if (incomingNotes && incomingNotes !== curExisting.notes) {
+        curExisting.notes = incomingNotes;
+        existingChanged = true;
+      }
+      if (alreadyApprovedInCentral) {
+        curExisting.status = "approved";
+        existingChanged = true;
+      }
+    }
+    return { submission: curExisting, isNewPending: false, changed: existingChanged };
+  }
+
+  const baseline = resolveConsumerBaselineServer(resolvedAcc, resolvedMeter, rId);
+  let prev = rr.previousReading !== undefined ? normalizeOdometerServer(rr.previousReading) : baseline;
+  if (prev === 0 && baseline > 0 && curr >= baseline) {
+    prev = baseline;
+  }
+  const odo = computeOdometerServer(prev, curr, rr.consumption);
+
+  const rawGps = rr.gpsCoordinates || rr.coordinates || rr.gps;
+  const coords =
+    rawGps && typeof rawGps === "object"
+      ? {
+          latitude: Number(rawGps.latitude ?? rawGps.lat ?? 8.5372),
+          longitude: Number(rawGps.longitude ?? rawGps.lng ?? 124.7523),
+        }
+      : undefined;
+
+  const resolvedReadingDate = rawDateVal || new Date().toISOString().split("T")[0];
+  const defaultPeriod = deriveBillingPeriodFromScheduleServer(resolvedReadingDate, rr.dueDate);
+  const mappedStatus: MobileReadingSubmission["status"] =
+    alreadyApprovedInCentral || remoteStatusRaw === "approved" || remoteStatusRaw === "verified"
+      ? "approved"
+      : remoteStatusRaw === "rejected"
+        ? "rejected"
+        : "pending_approval";
+
+  const submission: MobileReadingSubmission = {
+    id: rId,
+    accountNumber: resolvedAcc,
+    consumerName: rr.consumerName || (matchedConsumer ? matchedConsumer.name : "Consumer Account"),
+    meterNumber: resolvedMeter,
+    billingPeriod: rr.billingPeriod || defaultPeriod,
+    readingDate: resolvedReadingDate,
+    previousReading: odo.previousReading,
+    presentReading: odo.currentReading,
+    currentReading: odo.currentReading,
+    consumption: odo.consumption,
+    readerId: rr.readerId || "WDT-FIELD",
+    readerName: rr.readerName || rr.meterReaderName || "Field Meter Officer",
+    route: rr.barangay || rr.route || (matchedConsumer ? matchedConsumer.barangay : "Poblacion"),
+    status: mappedStatus,
+    photoUrl: rr.photoUrl || rr.dialPhotoUrl || rr.imageUrl || "",
+    coordinates: coords,
+    gpsAccuracy: typeof rawGps?.accuracy === "number" ? rawGps.accuracy : undefined,
+    meterCondition: rr.meterCondition || undefined,
+    ocrConfidence: typeof rr.ocrConfidence === "number" ? rr.ocrConfidence : undefined,
+    isAnomaly:
+      typeof rr.isAnomaly === "boolean"
+        ? rr.isAnomaly ||
+          odo.consumption >= 20 ||
+          Boolean(rr.meterCondition && String(rr.meterCondition).trim().toUpperCase() !== "NORMAL")
+        : odo.consumption >= 20 ||
+          Boolean(rr.meterCondition && String(rr.meterCondition).trim().toUpperCase() !== "NORMAL"),
+    anomalyReason:
+      rr.anomalyReason ||
+      (odo.consumption >= 20 ||
+      Boolean(rr.meterCondition && String(rr.meterCondition).trim().toUpperCase() !== "NORMAL")
+        ? "High Usage / Condition Alert — Verify"
+        : undefined),
+    mobileSyncSource: syncSource,
+    notes:
+      rr.remarks ||
+      rr.notes ||
+      (rr.meterCondition && String(rr.meterCondition).toUpperCase() !== "NORMAL"
+        ? `Field Meter Condition: ${rr.meterCondition}`
+        : "Synced from Tagoloan Mobile Field Terminal"),
+    submittedAt: rr.submittedAt || rr.timestamp || new Date().toISOString(),
+  };
+
+  pendingMobileReadings.unshift(submission);
+  return {
+    submission,
+    isNewPending: submission.status === "pending_approval",
+    changed: true,
+  };
+}
+
 async function pullReadingsFromMobileTerminal(): Promise<number> {
   try {
-    const resp = await fetchMobileTerminal("/api/readings", { method: "GET" });
-    if (!resp.ok) return pendingMobileReadings.length;
-    const data = await resp.json();
-    const remoteReadings: any[] = Array.isArray(data)
-      ? data
-      : Array.isArray(data?.readings)
-        ? data.readings
-        : Array.isArray(data?.data)
-          ? data.data
-          : [];
+    let remoteReadings: any[] = [];
+    for (const endpoint of ["/api/readings", "/api/readings/pending", "/api/sync/readings"]) {
+      try {
+        const resp = await fetchMobileTerminal(endpoint, { method: "GET" });
+        if (!resp.ok) continue;
+        const data = await resp.json();
+        const extracted: any[] = Array.isArray(data)
+          ? data
+          : Array.isArray(data?.readings)
+            ? data.readings
+            : Array.isArray(data?.data)
+              ? data.data
+              : [];
+        if (extracted.length > 0) {
+          remoteReadings = extracted;
+          break;
+        }
+      } catch {
+        // Try fallback endpoint
+      }
+    }
+
+    if (remoteReadings.length === 0) {
+      mobileBridgeState.syncedReadingsCount = pendingMobileReadings.length;
+      return pendingMobileReadings.length;
+    }
 
     let storeChanged = false;
     const newlyIngested: MobileReadingSubmission[] = [];
 
     for (const rr of remoteReadings) {
-      if (!rr || (!rr.accountNumber && !rr.meterNumber)) continue;
-      const rId = String(rr.id || `MOB-${rr.accountNumber}-${rr.readingDate || Date.now()}`).trim();
-      const cleanAcc = String(rr.accountNumber || "").replace(/^#/, "").trim().toUpperCase();
-      const cleanMeter = String(rr.meterNumber || rr.meterSerial || "").trim().toUpperCase();
-
-      const matchedConsumer = syncedConsumers.find(
-        c =>
-          (cleanAcc && String(c.accountNumber || "").replace(/^#/, "").trim().toUpperCase() === cleanAcc) ||
-          (cleanMeter && String(c.meterNumber || "").trim().toUpperCase() === cleanMeter)
-      );
-
-      const resolvedAcc = matchedConsumer ? matchedConsumer.accountNumber : (cleanAcc || "UNKNOWN");
-      const resolvedMeter = cleanMeter || (matchedConsumer ? matchedConsumer.meterNumber : "MT-TAG");
-
-      const alreadyBilledInCentral = reconciledBillingRecords.has(rId);
-      const existingIdx = pendingMobileReadings.findIndex(x => x.id === rId);
-      const alreadyApprovedInCentral =
-        alreadyBilledInCentral || (existingIdx >= 0 && pendingMobileReadings[existingIdx].status === "approved");
-      const alreadyRejectedInCentral =
-        existingIdx >= 0 && pendingMobileReadings[existingIdx].status === "rejected";
-
-      const remoteStatusRaw = String(rr.status || rr.syncStatus || "pending_approval").trim().toLowerCase();
-      if (alreadyApprovedInCentral && remoteStatusRaw !== "approved" && remoteStatusRaw !== "verified") {
-        forwardReadingDecisionToMobileTerminal(rId, "approve", "TWD Central Sync").catch(() => {});
+      const res = ingestMobileReadingRecordServer(rr, "rest_pull");
+      if (res.changed) storeChanged = true;
+      if (res.isNewPending && res.submission) {
+        newlyIngested.push(res.submission);
       }
-      if (alreadyRejectedInCentral && remoteStatusRaw !== "rejected") {
-        forwardReadingDecisionToMobileTerminal(
-          rId,
-          "reject",
-          "TWD Central Sync",
-          pendingMobileReadings[existingIdx]?.rejectionReason
-        ).catch(() => {});
-      }
-
-      if (existingIdx >= 0) {
-        continue;
-      }
-
-      // Normalize 5-digit odometer (00000-99999) with rollover continuity
-      const curr = normalizeOdometerServer(rr.currentReading ?? rr.presentReading ?? 0);
-      const baseline = resolveConsumerBaselineServer(resolvedAcc, resolvedMeter, rId);
-      let prev = rr.previousReading !== undefined ? normalizeOdometerServer(rr.previousReading) : baseline;
-      if (prev === 0 && baseline > 0 && curr >= baseline) {
-        prev = baseline;
-      }
-      const odo = computeOdometerServer(prev, curr, rr.consumption);
-
-      const rawGps = rr.gpsCoordinates || rr.coordinates || rr.gps;
-      const coords =
-        rawGps && typeof rawGps === "object"
-          ? {
-              latitude: Number(rawGps.latitude ?? rawGps.lat ?? 8.5372),
-              longitude: Number(rawGps.longitude ?? rawGps.lng ?? 124.7523),
-            }
-          : undefined;
-
-      const defaultPeriod = new Date().toLocaleDateString("en-US", { month: "long", year: "numeric" });
-      const mappedStatus: MobileReadingSubmission["status"] =
-        alreadyApprovedInCentral || remoteStatusRaw === "approved" || remoteStatusRaw === "verified"
-          ? "approved"
-          : remoteStatusRaw === "rejected"
-            ? "rejected"
-            : "pending_approval";
-
-      const submission: MobileReadingSubmission = {
-        id: rId,
-        accountNumber: resolvedAcc,
-        consumerName: rr.consumerName || (matchedConsumer ? matchedConsumer.name : "Consumer Account"),
-        meterNumber: resolvedMeter,
-        billingPeriod: rr.billingPeriod || defaultPeriod,
-        readingDate: rr.readingDate
-          ? String(rr.readingDate).split("T")[0]
-          : new Date().toISOString().split("T")[0],
-        previousReading: odo.previousReading,
-        presentReading: odo.currentReading,
-        currentReading: odo.currentReading,
-        consumption: odo.consumption,
-        readerId: rr.readerId || "WDT-FIELD",
-        readerName: rr.readerName || "Field Meter Officer",
-        route: rr.barangay || rr.route || (matchedConsumer ? matchedConsumer.barangay : "Poblacion"),
-        status: mappedStatus,
-        photoUrl: rr.photoUrl || rr.dialPhotoUrl || "",
-        coordinates: coords,
-        gpsAccuracy: typeof rawGps?.accuracy === "number" ? rawGps.accuracy : undefined,
-        meterCondition: rr.meterCondition || undefined,
-        ocrConfidence: typeof rr.ocrConfidence === "number" ? rr.ocrConfidence : undefined,
-        isAnomaly:
-          typeof rr.isAnomaly === "boolean"
-            ? rr.isAnomaly ||
-              odo.consumption >= 20 ||
-              Boolean(rr.meterCondition && String(rr.meterCondition).trim().toUpperCase() !== "NORMAL")
-            : odo.consumption >= 20 ||
-              Boolean(rr.meterCondition && String(rr.meterCondition).trim().toUpperCase() !== "NORMAL"),
-        anomalyReason:
-          rr.anomalyReason ||
-          (odo.consumption >= 20 ||
-          Boolean(rr.meterCondition && String(rr.meterCondition).trim().toUpperCase() !== "NORMAL")
-            ? "High Usage / Condition Alert — Verify"
-            : undefined),
-        mobileSyncSource: "rest_pull",
-        notes:
-          rr.remarks ||
-          rr.notes ||
-          (rr.meterCondition && String(rr.meterCondition).toUpperCase() !== "NORMAL"
-            ? `Field Meter Condition: ${rr.meterCondition}`
-            : "Synced from Tagoloan Mobile Field Terminal"),
-        submittedAt: rr.submittedAt || rr.timestamp || new Date().toISOString(),
-      };
-
-      pendingMobileReadings.unshift(submission);
-      newlyIngested.push(submission);
-      storeChanged = true;
     }
 
     if (storeChanged) {
@@ -7721,16 +7838,14 @@ async function pullReadingsFromMobileTerminal(): Promise<number> {
     }
 
     for (const sub of newlyIngested) {
-      if (sub.status === "pending_approval") {
-        broadcast("READING_SUBMITTED_FOR_APPROVAL", {
-          reading: sub,
-          message: `Mobile Field Reading received for Account #${sub.accountNumber} (${formatOdometerServer(sub.previousReading)} → ${formatOdometerServer(sub.currentReading)} = ${sub.consumption} m³).`,
-        });
-        broadcast("reading:submitted", {
-          reading: sub,
-          message: `Mobile Field Reading received for Account #${sub.accountNumber} (${sub.consumption} m³).`,
-        });
-      }
+      broadcast("READING_SUBMITTED_FOR_APPROVAL", {
+        reading: sub,
+        message: `Mobile Field Reading received for Account #${sub.accountNumber} (${formatOdometerServer(sub.previousReading)} → ${formatOdometerServer(sub.currentReading)} = ${sub.consumption} m³).`,
+      });
+      broadcast("reading:submitted", {
+        reading: sub,
+        message: `Mobile Field Reading received for Account #${sub.accountNumber} (${sub.consumption} m³).`,
+      });
     }
 
     mobileBridgeState.syncedReadingsCount = pendingMobileReadings.length;
@@ -8298,8 +8413,38 @@ function connectMobileTerminalWebSocket(): void {
         if (
           eventType === "READING_SUBMITTED_FOR_APPROVAL" ||
           eventType === "LIVE_READING_UPDATE" ||
-          eventType === "BATCH_SYNC_PROCESSED"
+          eventType === "BATCH_SYNC_PROCESSED" ||
+          eventType === "reading:submitted" ||
+          eventType === "NEW_READING_SUBMITTED" ||
+          eventType === "readings:new" ||
+          eventType === "READINGS_BATCH_SYNCED" ||
+          eventType === "READING_SUBMITTED" ||
+          eventType === "BATCH_SYNC"
         ) {
+          const wsIncoming = Array.isArray(msg?.payload?.readings)
+            ? msg.payload.readings
+            : msg?.payload?.reading
+              ? [msg.payload.reading]
+              : [];
+          if (wsIncoming.length > 0) {
+            let wsChanged = false;
+            const wsNewPending: MobileReadingSubmission[] = [];
+            for (const item of wsIncoming) {
+              const res = ingestMobileReadingRecordServer(item, "direct_push");
+              if (res.changed) wsChanged = true;
+              if (res.isNewPending && res.submission) wsNewPending.push(res.submission);
+            }
+            if (wsChanged) {
+              savePortalSyncStore();
+              mobileBridgeState.syncedReadingsCount = pendingMobileReadings.length;
+            }
+            for (const sub of wsNewPending) {
+              broadcast("READING_SUBMITTED_FOR_APPROVAL", {
+                reading: sub,
+                message: `Mobile Field Reading received for Account #${sub.accountNumber} (${formatOdometerServer(sub.previousReading)} → ${formatOdometerServer(sub.currentReading)} = ${sub.consumption} m³).`,
+              });
+            }
+          }
           pullReadingsFromMobileTerminal()
             .then(() => syncWithSystemSitePeer(false))
             .catch(() => {});

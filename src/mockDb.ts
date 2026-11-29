@@ -2249,17 +2249,52 @@ export const mockDb = {
     });
     incoming.forEach(ir => {
       if (!ir?.id) return;
+      const rawAny = ir as any;
       const odo = computeOdometerConsumption(
         ir.previousReading,
         ir.currentReading ?? ir.presentReading,
         ir.consumption
       );
+      const hasAlert = Boolean(
+        ir.isAnomaly ||
+          odo.consumption >= 20 ||
+          (ir.meterCondition && String(ir.meterCondition).trim().toUpperCase() !== 'NORMAL')
+      );
+      const rawStatus = String(ir.status || '').trim().toLowerCase();
+      const mappedStatus: MeterReading['status'] =
+        rawStatus === 'verified' || rawStatus === 'approved'
+          ? 'verified'
+          : rawStatus === 'cancelled'
+            ? 'cancelled'
+            : hasAlert
+              ? 'flagged_abnormal'
+              : rawStatus === 'pending' || rawStatus === 'pending_approval' || rawStatus === 'flagged_abnormal' || !rawStatus
+                ? 'pending'
+                : (ir.status as MeterReading['status']);
+      const resolvedPhoto = ir.imageUrl || rawAny.photoUrl || ir.meterImageUrl || '';
+      const resolvedCoords =
+        ir.gpsLocation ||
+        (rawAny.coordinates
+          ? `${rawAny.coordinates.latitude ?? rawAny.coordinates.lat ?? ''}, ${rawAny.coordinates.longitude ?? rawAny.coordinates.lng ?? ''}`
+          : '');
       const cleanIr: MeterReading = {
         ...ir,
         previousReading: odo.previousReading,
         presentReading: odo.currentReading,
         currentReading: odo.currentReading,
         consumption: odo.consumption,
+        status: mappedStatus,
+        meterReaderName: ir.meterReaderName || rawAny.readerName || 'Field Meter Officer',
+        imageUrl: resolvedPhoto,
+        meterImageUrl: ir.meterImageUrl || resolvedPhoto,
+        gpsLocation: resolvedCoords,
+        billingPeriod: ir.billingPeriod || deriveBillingPeriodFromSchedule(ir.readingDate, ir.dueDate),
+        ...(hasAlert
+          ? {
+              isAnomaly: true,
+              anomalyReason: ir.anomalyReason || 'High Usage / Condition Alert — Verify',
+            }
+          : {}),
       };
       const prev = map.get(ir.id);
       if (!prev) {
