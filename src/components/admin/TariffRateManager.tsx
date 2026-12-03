@@ -3,32 +3,33 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useId } from 'react';
-import { 
-  TrendingUp, 
-  PhilippinePeso, 
-  Bell, 
-  CheckCircle2, 
-  AlertTriangle, 
-  RotateCcw, 
-  ShieldCheck, 
-  Sliders, 
-  Building2, 
-  Home, 
+import React, { useState, useId, useRef } from 'react';
+import {
+  TrendingUp,
+  PhilippinePeso,
+  RotateCcw,
+  ShieldCheck,
+  Sliders,
+  Building2,
+  Home,
   ArrowRight,
-  Flame,
   Layers,
-  Zap,
   Percent,
-  Check
+  Check,
+  AlertTriangle,
+  Calendar,
+  FileText,
+  Bell,
+  Megaphone,
+  Droplets,
+  Info,
 } from 'lucide-react';
-import { 
-  WaterTariffConfig, 
-  DEFAULT_TARIFF_CONFIG, 
-  OFFICIAL_TARIFF_BASELINE_SCHEMA,
-  getActiveTariffConfig, 
-  calculateWaterTariff, 
-  calculateFranchiseTax 
+import {
+  WaterTariffConfig,
+  DEFAULT_TARIFF_CONFIG,
+  getActiveTariffConfig,
+  calculateWaterTariff,
+  calculateFranchiseTax,
 } from '../../utils/tariffCalculator';
 import { mockDb } from '../../mockDb';
 import { User, Consumer, MeterReading, Announcement } from '../../types';
@@ -55,131 +56,178 @@ interface TariffRateManagerProps {
   onTariffApplied?: (config: WaterTariffConfig) => void;
 }
 
+type TargetScope = 'Residential' | 'Commercial' | 'both';
+type InputMethod = 'flat_m3' | 'percentage' | 'manual';
+
 export const TariffRateManager: React.FC<TariffRateManagerProps> = ({
   currentUser,
   consumers,
   readings,
   setAnnouncements,
-  onTariffApplied
+  onTariffApplied,
 }) => {
   const toast = useToast();
 
   // Active saved tariff
   const [activeTariff, setActiveTariff] = useState<WaterTariffConfig>(() => getActiveTariffConfig());
 
-  // Form state for proposed price hike
+  // Target classification state: 'Residential' | 'Commercial' | 'both'
+  const [targetScope, setTargetScope] = useState<TargetScope>('Residential');
+
+  // Single unified input method: Flat +₱/m³, Percentage +%, or Manual Brackets
+  const [inputMethod, setInputMethod] = useState<InputMethod>('flat_m3');
+  const [quickFlatValue, setQuickFlatValue] = useState<number>(0);
+  const [quickPercentValue, setQuickPercentValue] = useState<number>(10);
+
+  // Proposed tariff config (starts matching activeTariff with zero surprise changes)
   const [formConfig, setFormConfig] = useState<WaterTariffConfig>(() => ({
     ...activeTariff,
     version: (activeTariff.version || 1) + 1,
     updatedAt: new Date().toISOString(),
     updatedBy: currentUser.name || 'Admin Operations Staff',
-    effectiveDate: new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' }),
+    effectiveDate: new Date().toLocaleDateString('en-US', {
+      month: 'long',
+      day: 'numeric',
+      year: 'numeric',
+    }),
     resolutionNumber: `TWD-BR-${new Date().getFullYear()}-${String(Math.floor(10 + Math.random() * 90))}`,
-    memoNotes: 'Official Tagoloan Water District price hike adjustment to cover escalating electricity tariff, water treatment inputs, and municipal transmission pipeline maintenance.'
+    memoNotes:
+      'Official Tagoloan Water District rate adjustment for power, water treatment, and pipeline maintenance.',
   }));
-
-  // Target classification state: 'Residential' | 'Commercial' | 'both'
-  const [targetScope, setTargetScope] = useState<'Residential' | 'Commercial' | 'both'>('Residential');
-
-  // Adjustment mode: 'quick' | 'manual'
-  const [adjustmentMode, setAdjustmentMode] = useState<'quick' | 'manual'>('quick');
-
-  // Quick adjustment type: 'percentage' | 'flat_m3'
-  const [quickType, setQuickType] = useState<'percentage' | 'flat_m3'>('flat_m3');
-  const [quickFlatValue, setQuickFlatValue] = useState<number>(2.00);
-  const [quickPercentValue, setQuickPercentValue] = useState<number>(10);
 
   // Notification options
   const [notifyAllConsumers, setNotifyAllConsumers] = useState(true);
   const [postAnnouncement, setPostAnnouncement] = useState(true);
-  const [broadcastWebSocket, setBroadcastWebSocket] = useState(true);
 
   // Live impact simulator state
   const [simUsage, setSimUsage] = useState<number>(18);
+  const [previewClass, setPreviewClass] = useState<'Residential' | 'Commercial'>('Residential');
 
   // Confirmation modal state
   const [showConfirmModal, setShowConfirmModal] = useState(false);
   const [isApplying, setIsApplying] = useState(false);
 
-  // Filtered account counts
+  // Section refs for smooth step navigation
+  const step1Ref = useRef<HTMLDivElement | null>(null);
+  const step2Ref = useRef<HTMLDivElement | null>(null);
+  const step3Ref = useRef<HTMLDivElement | null>(null);
+
+  const formEffectiveDateId = useId();
+  const formResolutionNumberId = useId();
+
+  // Active registered account counts
   const residentialConsumersCount = consumers.filter(
-    c => c.consumerType !== 'Commercial' && c.accountNumber && !c.accountNumber.toUpperCase().startsWith('PENDING')
+    (c) =>
+      c.consumerType !== 'Commercial' &&
+      c.accountNumber &&
+      !c.accountNumber.toUpperCase().startsWith('PENDING')
   ).length;
   const commercialConsumersCount = consumers.filter(
-    c => c.consumerType === 'Commercial' && c.accountNumber && !c.accountNumber.toUpperCase().startsWith('PENDING')
+    (c) =>
+      c.consumerType === 'Commercial' &&
+      c.accountNumber &&
+      !c.accountNumber.toUpperCase().startsWith('PENDING')
   ).length;
 
-  // Apply quick flat increase per m3
-  const applyQuickFlatHike = (hikePerM3: number) => {
-    setQuickFlatValue(hikePerM3);
-    setFormConfig(prev => {
-      const updated = { ...prev };
-      if (targetScope === 'both' || targetScope === 'Residential') {
-        const nextResBase = Math.round(((activeTariff.residential.ratePerM3 ?? activeTariff.residential.baseMinCharge) + hikePerM3) * 100) / 100;
-        updated.residential = {
-          ...activeTariff.residential,
-          ratePerM3: nextResBase,
-          baseMinCharge: nextResBase,
-          tier1_rate: Math.round((activeTariff.residential.tier1_rate + hikePerM3) * 100) / 100,
-          tier2_rate: Math.round((activeTariff.residential.tier2_rate + hikePerM3) * 100) / 100,
-          tier3_rate: Math.round((activeTariff.residential.tier3_rate + hikePerM3) * 100) / 100,
-          tier4_rate: Math.round((activeTariff.residential.tier4_rate + hikePerM3) * 100) / 100,
-        };
-      }
-      if (targetScope === 'both' || targetScope === 'Commercial') {
-        const commHike = targetScope === 'Commercial' ? hikePerM3 : Math.round((hikePerM3 * 1.5) * 100) / 100;
-        const nextCommBase = Math.round(((activeTariff.commercial.ratePerM3 ?? activeTariff.commercial.baseMinCharge) + commHike) * 100) / 100;
-        updated.commercial = {
-          ...activeTariff.commercial,
-          ratePerM3: nextCommBase,
-          baseMinCharge: nextCommBase,
-          tier1_rate: Math.round((activeTariff.commercial.tier1_rate + commHike) * 100) / 100,
-          tier2_rate: Math.round((activeTariff.commercial.tier2_rate + commHike) * 100) / 100,
-          tier3_rate: Math.round((activeTariff.commercial.tier3_rate + commHike) * 100) / 100,
-          tier4_rate: Math.round((activeTariff.commercial.tier4_rate + commHike) * 100) / 100,
-          tier5_rate: Math.round((activeTariff.commercial.tier5_rate + commHike) * 100) / 100,
-        };
-      }
-      return updated;
+  const activeResRate = activeTariff.residential.ratePerM3 ?? activeTariff.residential.baseMinCharge;
+  const activeCommRate = activeTariff.commercial.ratePerM3 ?? activeTariff.commercial.baseMinCharge;
+  const effectiveResRate = formConfig.residential.ratePerM3 ?? formConfig.residential.baseMinCharge;
+  const effectiveCommRate = formConfig.commercial.ratePerM3 ?? formConfig.commercial.baseMinCharge;
+
+  // Recomputes proposed residential/commercial tiers cleanly from activeTariff for the given scope
+  const recomputeQuickFlat = (hikePerM3: number, scope: TargetScope) => {
+    const safeHike = Number.isFinite(hikePerM3) ? Math.max(-50, Math.min(200, hikePerM3)) : 0;
+    setQuickFlatValue(safeHike);
+    setFormConfig((prev) => {
+      const nextRes =
+        scope === 'Residential' || scope === 'both'
+          ? {
+              ratePerM3: Math.max(0, Math.round((activeResRate + safeHike) * 100) / 100),
+              baseMinCharge: Math.max(0, Math.round((activeResRate + safeHike) * 100) / 100),
+              tier1_rate: Math.max(0, Math.round((activeTariff.residential.tier1_rate + safeHike) * 100) / 100),
+              tier2_rate: Math.max(0, Math.round((activeTariff.residential.tier2_rate + safeHike) * 100) / 100),
+              tier3_rate: Math.max(0, Math.round((activeTariff.residential.tier3_rate + safeHike) * 100) / 100),
+              tier4_rate: Math.max(0, Math.round((activeTariff.residential.tier4_rate + safeHike) * 100) / 100),
+            }
+          : { ...activeTariff.residential };
+
+      const commHike = scope === 'both' ? Math.round(safeHike * 1.5 * 100) / 100 : safeHike;
+      const nextComm =
+        scope === 'Commercial' || scope === 'both'
+          ? {
+              ratePerM3: Math.max(0, Math.round((activeCommRate + commHike) * 100) / 100),
+              baseMinCharge: Math.max(0, Math.round((activeCommRate + commHike) * 100) / 100),
+              tier1_rate: Math.max(0, Math.round((activeTariff.commercial.tier1_rate + commHike) * 100) / 100),
+              tier2_rate: Math.max(0, Math.round((activeTariff.commercial.tier2_rate + commHike) * 100) / 100),
+              tier3_rate: Math.max(0, Math.round((activeTariff.commercial.tier3_rate + commHike) * 100) / 100),
+              tier4_rate: Math.max(0, Math.round((activeTariff.commercial.tier4_rate + commHike) * 100) / 100),
+              tier5_rate: Math.max(0, Math.round((activeTariff.commercial.tier5_rate + commHike) * 100) / 100),
+            }
+          : { ...activeTariff.commercial };
+
+      return { ...prev, residential: nextRes, commercial: nextComm };
     });
   };
 
-  // Apply quick percentage increase
-  const applyQuickPercentHike = (pct: number) => {
-    setQuickPercentValue(pct);
-    const multiplier = 1 + (pct / 100);
-    setFormConfig(prev => {
-      const updated = { ...prev };
-      if (targetScope === 'both' || targetScope === 'Residential') {
-        const resBase = Math.round((activeTariff.residential.ratePerM3 ?? activeTariff.residential.baseMinCharge) * multiplier * 100) / 100;
-        updated.residential = {
-          ratePerM3: resBase,
-          baseMinCharge: resBase,
-          tier1_rate: Math.round(activeTariff.residential.tier1_rate * multiplier * 100) / 100,
-          tier2_rate: Math.round(activeTariff.residential.tier2_rate * multiplier * 100) / 100,
-          tier3_rate: Math.round(activeTariff.residential.tier3_rate * multiplier * 100) / 100,
-          tier4_rate: Math.round(activeTariff.residential.tier4_rate * multiplier * 100) / 100,
-        };
-      }
-      if (targetScope === 'both' || targetScope === 'Commercial') {
-        const commBase = Math.round((activeTariff.commercial.ratePerM3 ?? activeTariff.commercial.baseMinCharge) * multiplier * 100) / 100;
-        updated.commercial = {
-          ratePerM3: commBase,
-          baseMinCharge: commBase,
-          tier1_rate: Math.round(activeTariff.commercial.tier1_rate * multiplier * 100) / 100,
-          tier2_rate: Math.round(activeTariff.commercial.tier2_rate * multiplier * 100) / 100,
-          tier3_rate: Math.round(activeTariff.commercial.tier3_rate * multiplier * 100) / 100,
-          tier4_rate: Math.round(activeTariff.commercial.tier4_rate * multiplier * 100) / 100,
-          tier5_rate: Math.round(activeTariff.commercial.tier5_rate * multiplier * 100) / 100,
-        };
-      }
-      return updated;
+  const recomputeQuickPercent = (pct: number, scope: TargetScope) => {
+    const safePct = Number.isFinite(pct) ? Math.max(-50, Math.min(200, pct)) : 0;
+    setQuickPercentValue(safePct);
+    const multiplier = 1 + safePct / 100;
+    setFormConfig((prev) => {
+      const nextRes =
+        scope === 'Residential' || scope === 'both'
+          ? {
+              ratePerM3: Math.max(0, Math.round(activeResRate * multiplier * 100) / 100),
+              baseMinCharge: Math.max(0, Math.round(activeResRate * multiplier * 100) / 100),
+              tier1_rate: Math.max(0, Math.round(activeTariff.residential.tier1_rate * multiplier * 100) / 100),
+              tier2_rate: Math.max(0, Math.round(activeTariff.residential.tier2_rate * multiplier * 100) / 100),
+              tier3_rate: Math.max(0, Math.round(activeTariff.residential.tier3_rate * multiplier * 100) / 100),
+              tier4_rate: Math.max(0, Math.round(activeTariff.residential.tier4_rate * multiplier * 100) / 100),
+            }
+          : { ...activeTariff.residential };
+
+      const nextComm =
+        scope === 'Commercial' || scope === 'both'
+          ? {
+              ratePerM3: Math.max(0, Math.round(activeCommRate * multiplier * 100) / 100),
+              baseMinCharge: Math.max(0, Math.round(activeCommRate * multiplier * 100) / 100),
+              tier1_rate: Math.max(0, Math.round(activeTariff.commercial.tier1_rate * multiplier * 100) / 100),
+              tier2_rate: Math.max(0, Math.round(activeTariff.commercial.tier2_rate * multiplier * 100) / 100),
+              tier3_rate: Math.max(0, Math.round(activeTariff.commercial.tier3_rate * multiplier * 100) / 100),
+              tier4_rate: Math.max(0, Math.round(activeTariff.commercial.tier4_rate * multiplier * 100) / 100),
+              tier5_rate: Math.max(0, Math.round(activeTariff.commercial.tier5_rate * multiplier * 100) / 100),
+            }
+          : { ...activeTariff.commercial };
+
+      return { ...prev, residential: nextRes, commercial: nextComm };
     });
   };
 
-  // Reset to default baseline
+  const handleSelectScope = (nextScope: TargetScope) => {
+    setTargetScope(nextScope);
+    if (nextScope === 'Residential') setPreviewClass('Residential');
+    if (nextScope === 'Commercial') setPreviewClass('Commercial');
+
+    if (inputMethod === 'flat_m3') {
+      recomputeQuickFlat(quickFlatValue, nextScope);
+    } else if (inputMethod === 'percentage') {
+      recomputeQuickPercent(quickPercentValue, nextScope);
+    }
+  };
+
+  const handleSelectMethod = (method: InputMethod) => {
+    setInputMethod(method);
+    if (method === 'flat_m3') {
+      recomputeQuickFlat(quickFlatValue, targetScope);
+    } else if (method === 'percentage') {
+      recomputeQuickPercent(quickPercentValue, targetScope);
+    }
+  };
+
   const handleResetToBaseline = () => {
-    setFormConfig(prev => ({
+    setQuickFlatValue(0);
+    setQuickPercentValue(0);
+    setFormConfig((prev) => ({
       ...prev,
       residential: { ...DEFAULT_TARIFF_CONFIG.residential },
       commercial: { ...DEFAULT_TARIFF_CONFIG.commercial },
@@ -189,7 +237,15 @@ export const TariffRateManager: React.FC<TariffRateManagerProps> = ({
     toast.info('Rates reset to standard baseline (₱10.00/m³ Residential, ₱25.00/m³ Commercial).');
   };
 
-  // Execute tariff save
+  const scrollToStep = (ref: React.RefObject<HTMLDivElement | null>) => {
+    ref.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
+  // Detect whether any rate actually changed vs activeTariff
+  const hasRateChanges =
+    JSON.stringify(formConfig.residential) !== JSON.stringify(activeTariff.residential) ||
+    JSON.stringify(formConfig.commercial) !== JSON.stringify(activeTariff.commercial);
+
   const handleApplyTariff = async () => {
     setIsApplying(true);
     try {
@@ -200,19 +256,26 @@ export const TariffRateManager: React.FC<TariffRateManagerProps> = ({
         updatedBy: currentUser.name || 'Admin Operations Staff',
       };
 
-      // 1. Save to mockDb and active state
       mockDb.saveTariffConfig(finalConfig);
       setActiveTariff(finalConfig);
-
-      // 2. Persist to API
       apiClient.saveTariffConfig(finalConfig).catch(() => {});
 
-      // 3. Issue notifications if selected
       if (notifyAllConsumers) {
-        const scopeLabel = targetScope === 'Residential' ? 'Residential' : targetScope === 'Commercial' ? 'Commercial' : 'District-Wide';
+        const scopeLabel =
+          targetScope === 'Residential'
+            ? 'Residential'
+            : targetScope === 'Commercial'
+              ? 'Commercial'
+              : 'District-Wide';
         const resBase = finalConfig.residential.ratePerM3 ?? finalConfig.residential.baseMinCharge;
         const commBase = finalConfig.commercial.ratePerM3 ?? finalConfig.commercial.baseMinCharge;
-        const summaryMsg = `Pursuant to Board Resolution ${finalConfig.resolutionNumber}, water rates effective ${finalConfig.effectiveDate} apply to NEW meter readings going forward (${targetScope === 'Commercial' ? `Commercial: ₱${commBase.toFixed(2)}/m³` : `Residential: ₱${resBase.toFixed(2)}/m³`}, 2% Franchise Tax, 10% Late Penalty). Previous billed statements remain unchanged.`;
+        const summaryMsg = `Pursuant to Board Resolution ${finalConfig.resolutionNumber}, water rates effective ${finalConfig.effectiveDate} apply to NEW meter readings going forward (${
+          targetScope === 'Commercial'
+            ? `Commercial: ₱${commBase.toFixed(2)}/m³`
+            : targetScope === 'both'
+              ? `Residential: ₱${resBase.toFixed(2)}/m³ · Commercial: ₱${commBase.toFixed(2)}/m³`
+              : `Residential: ₱${resBase.toFixed(2)}/m³`
+        }, 2% Franchise Tax, 10% Late Penalty). Previous billed statements remain unchanged.`;
 
         const createdNotif = mockDb.addNotification({
           accountNumber: 'ALL',
@@ -227,34 +290,34 @@ export const TariffRateManager: React.FC<TariffRateManagerProps> = ({
         });
       }
 
-      // 4. Publish public announcement
       if (postAnnouncement) {
         const resBase = finalConfig.residential.ratePerM3 ?? finalConfig.residential.baseMinCharge;
+        const commBase = finalConfig.commercial.ratePerM3 ?? finalConfig.commercial.baseMinCharge;
         const newAnn: Announcement = {
           id: `ann-tariff-${Date.now()}`,
           title: `District Advisory: Water Tariff Rate Adjustment (${finalConfig.resolutionNumber})`,
-          content: `Notice to all Tagoloan Water District Consumers: Effective ${finalConfig.effectiveDate}, an official water tariff rate adjustment has been implemented under ${finalConfig.resolutionNumber}. Baseline rate: ₱${resBase.toFixed(2)}/m³ (Residential). Existing/prior billed readings remain unchanged. ${finalConfig.memoNotes}`,
+          content: `Notice to all Tagoloan Water District Consumers: Effective ${finalConfig.effectiveDate}, an official water tariff rate adjustment has been implemented under ${finalConfig.resolutionNumber}. New baseline rates: Residential ₱${resBase.toFixed(2)}/m³, Commercial ₱${commBase.toFixed(2)}/m³. Existing/prior billed statements remain unchanged.`,
           category: 'info',
-          date: new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
+          date: new Date().toLocaleDateString('en-US', {
+            month: 'short',
+            day: 'numeric',
+            year: 'numeric',
+          }),
           postedBy: currentUser.name || 'Board of Directors / General Manager',
         };
         const currentAnns = mockDb.getAnnouncements();
         mockDb.saveAnnouncements([newAnn, ...currentAnns]);
-        setAnnouncements(prev => [newAnn, ...prev.filter(a => a.id !== newAnn.id)]);
+        setAnnouncements((prev) => [newAnn, ...prev.filter((a) => a.id !== newAnn.id)]);
       }
 
-      // 5. Broadcast WebSocket sync
-      if (broadcastWebSocket) {
-        sendRealtimeMessage('tariff:updated', {
-          config: finalConfig,
-          version: finalConfig.version,
-          targetScope,
-          resolutionNumber: finalConfig.resolutionNumber,
-          effectiveDate: finalConfig.effectiveDate,
-        });
-      }
+      sendRealtimeMessage('tariff:updated', {
+        config: finalConfig,
+        version: finalConfig.version,
+        targetScope,
+        resolutionNumber: finalConfig.resolutionNumber,
+        effectiveDate: finalConfig.effectiveDate,
+      });
 
-      // 6. Audit log
       mockDb.addAuditLog(
         currentUser.id,
         currentUser.name,
@@ -263,7 +326,6 @@ export const TariffRateManager: React.FC<TariffRateManagerProps> = ({
         `Adjusted ${targetScope} water tariff under ${finalConfig.resolutionNumber} (v${finalConfig.version}). Effective ${finalConfig.effectiveDate} for NEW readings only.`
       );
 
-      // 7. Dispatch events
       window.dispatchEvent(new CustomEvent('twd_database_updated'));
       window.dispatchEvent(new CustomEvent('twd_tariff_updated', { detail: finalConfig }));
 
@@ -272,635 +334,771 @@ export const TariffRateManager: React.FC<TariffRateManagerProps> = ({
       }
 
       setShowConfirmModal(false);
-      toast.success(`Water tariff adjustment successfully saved and implemented! New rates will apply to NEW meter readings.`);
+      toast.success(
+        'Tariff Rates Updated',
+        'New rates are active for upcoming readings. Existing bills remain locked.'
+      );
     } catch (err: any) {
-      toast.error(`Failed to implement price hike: ${err?.message || 'Unknown error'}`);
+      toast.error(
+        'Update Failed',
+        err?.message || 'Unable to save water tariff configuration.'
+      );
     } finally {
       setIsApplying(false);
     }
   };
 
-  // Helper simulator calculations
-  const simClass: 'Residential' | 'Commercial' = targetScope === 'Commercial' ? 'Commercial' : 'Residential';
-  const oldBaseCost = calculateWaterTariff(simUsage, simClass, activeTariff);
-  const oldTax = calculateFranchiseTax(oldBaseCost, activeTariff);
-  const oldTotal = Math.round((oldBaseCost + oldTax) * 100) / 100;
+  // Simulator calculations for active preview classification
+  const simClass: 'Residential' | 'Commercial' =
+    targetScope === 'both' ? previewClass : targetScope;
 
-  const newBaseCost = calculateWaterTariff(simUsage, simClass, formConfig);
-  const newTax = calculateFranchiseTax(newBaseCost, formConfig);
-  const newTotal = Math.round((newBaseCost + newTax) * 100) / 100;
+  const oldBase = calculateWaterTariff(simUsage, simClass, activeTariff);
+  const oldTax = calculateFranchiseTax(oldBase, activeTariff);
+  const oldTotal = Math.round((oldBase + oldTax) * 100) / 100;
+
+  const newBase = calculateWaterTariff(simUsage, simClass, formConfig);
+  const newTax = calculateFranchiseTax(newBase, formConfig);
+  const newTotal = Math.round((newBase + newTax) * 100) / 100;
 
   const simDiff = Math.round((newTotal - oldTotal) * 100) / 100;
-  const simPercentDiff = oldTotal > 0 ? Math.round(((newTotal - oldTotal) / oldTotal) * 1000) / 10 : 0;
-
-  const effectiveResRate = formConfig.residential.ratePerM3 ?? formConfig.residential.baseMinCharge;
-  const effectiveCommRate = formConfig.commercial.ratePerM3 ?? formConfig.commercial.baseMinCharge;
-  const activeResRate = activeTariff.residential.ratePerM3 ?? activeTariff.residential.baseMinCharge;
-  const activeCommRate = activeTariff.commercial.ratePerM3 ?? activeTariff.commercial.baseMinCharge;
-
-  const formEffectiveDateId = useId();
-  const formResolutionNumberId = useId();
-  const formMemoNotesId = useId();
 
   return (
-    <div className="space-y-6 animate-fade-in" id="tariff-rate-manager">
-      
-      {/* 1. Header Banner */}
-      <div className="bg-gradient-to-r from-slate-900 via-blue-950 to-slate-900 rounded-3xl p-6 sm:p-7 text-white border border-blue-900/50 shadow-xl relative overflow-hidden">
-        <div className="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-5 relative z-10">
-          <div className="space-y-2">
+    <div className="space-y-5 animate-fade-in" id="tariff-rate-manager">
+      {/* Compact Top Summary & Quick Step Jumper */}
+      <div className="bg-[#131D2E] border border-[#223147] rounded-2xl p-5 shadow-lg space-y-4">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="space-y-1.5">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="px-3 py-1 bg-blue-500/20 border border-blue-400/40 text-blue-300 font-black text-[10px] uppercase tracking-wider rounded-xl flex items-center space-x-1.5 shadow-xs">
-                <Sliders className="h-3.5 w-3.5 text-blue-400" />
-                <span>WATER TARIFF & PRICE HIKE MANAGER</span>
-              </span>
-              <span className="px-3 py-1 bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 font-black text-[10px] uppercase tracking-wider rounded-xl flex items-center space-x-1.5">
-                <span className="h-2 w-2 rounded-full bg-emerald-400"></span>
+              <span className="px-2.5 py-1 bg-emerald-950/70 border border-emerald-500/30 text-emerald-300 font-bold text-[10px] uppercase tracking-wider rounded-lg flex items-center gap-1.5">
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
                 <span>v{activeTariff.version || 1} Active</span>
               </span>
-              <span className="px-3 py-1 bg-slate-800 text-slate-300 font-mono text-[10px] rounded-xl border border-slate-700">
+              <span className="px-2.5 py-1 bg-[#0E1626] text-slate-300 font-mono text-[10px] rounded-lg border border-[#223147]">
                 {activeTariff.resolutionNumber}
               </span>
+              <span className="inline-flex items-center gap-1 text-[11px] text-sky-300">
+                <Info className="h-3.5 w-3.5 text-sky-400 shrink-0" />
+                <span>Applies only to new readings; past bills stay protected.</span>
+              </span>
             </div>
-
-            <h2 className="text-xl sm:text-2xl font-black tracking-tight text-white">
-              Water Meter Reading Tariff Rate Adjustment
+            <h2 className="text-lg sm:text-xl font-black text-slate-100 tracking-tight">
+              Water Tariff &amp; Price Adjustment
             </h2>
-            <p className="text-xs sm:text-sm text-slate-300 max-w-2xl leading-relaxed">
-              Easily adjust residential or commercial water rates in 3 simple steps. Adjustments apply strictly to new readings going forward; existing issued statements and payments remain protected.
-            </p>
           </div>
 
-          <div className="flex sm:flex-row lg:flex-col gap-2 shrink-0 w-full sm:w-auto">
-            <div className="bg-slate-800/90 border border-slate-700 rounded-2xl p-3 text-center min-w-[170px] flex-1 sm:flex-initial">
-              <span className="text-[10px] uppercase tracking-wider font-bold text-slate-400 block">Current Residential</span>
-              <div className="text-xl font-black text-emerald-400 font-mono mt-0.5">
-                ₱{activeResRate.toFixed(2)} / m³
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="bg-[#0E1626] border border-[#223147] rounded-xl px-3.5 py-2 flex items-center gap-2.5">
+              <Home className="h-4 w-4 text-emerald-400 shrink-0" />
+              <div>
+                <span className="text-[10px] text-slate-400 uppercase font-bold block leading-none">
+                  Residential Now
+                </span>
+                <span className="text-sm font-black text-emerald-400 font-mono">
+                  ₱{activeResRate.toFixed(2)}/m³
+                </span>
               </div>
-              <span className="text-[10px] text-slate-400">Baseline (1-10 m³)</span>
             </div>
-            <div className="bg-slate-800/90 border border-slate-700 rounded-2xl p-3 text-center min-w-[170px] flex-1 sm:flex-initial">
-              <span className="text-[10px] uppercase tracking-wider font-bold text-slate-400 block">Current Commercial</span>
-              <div className="text-xl font-black text-blue-400 font-mono mt-0.5">
-                ₱{activeCommRate.toFixed(2)} / m³
-              </div>
-              <span className="text-[10px] text-slate-400">Baseline (1-10 m³)</span>
-            </div>
-          </div>
-        </div>
-      </div>
 
-      {/* Main Adjustment Card */}
-      <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 sm:p-7 shadow-xl space-y-6 text-slate-100">
-        
-        {/* STEP 1: Select Target Scope */}
-        <div className="space-y-3 pb-5 border-b border-slate-800">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-            <div>
-              <div className="flex items-center space-x-2">
-                <span className="h-6 w-6 rounded-full bg-blue-600 text-white font-black text-xs flex items-center justify-center">1</span>
-                <h3 className="text-sm font-black text-white uppercase tracking-wider">
-                  Select Target Classification to Adjust
-                </h3>
+            <div className="bg-[#0E1626] border border-[#223147] rounded-xl px-3.5 py-2 flex items-center gap-2.5">
+              <Building2 className="h-4 w-4 text-blue-400 shrink-0" />
+              <div>
+                <span className="text-[10px] text-slate-400 uppercase font-bold block leading-none">
+                  Commercial Now
+                </span>
+                <span className="text-sm font-black text-blue-400 font-mono">
+                  ₱{activeCommRate.toFixed(2)}/m³
+                </span>
               </div>
-              <p className="text-xs text-slate-400 mt-1">
-                Choose whether this price adjustment applies to regular household consumers, commercial accounts, or both.
-              </p>
             </div>
+
             <button
               type="button"
               onClick={handleResetToBaseline}
-              className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white font-bold text-xs rounded-xl transition flex items-center space-x-1.5 self-start sm:self-auto cursor-pointer border border-slate-700"
-              title="Reset form values to default baseline"
+              className="px-3 py-2.5 bg-[#0E1626] hover:bg-[#152238] text-slate-300 hover:text-white font-bold text-xs rounded-xl transition flex items-center gap-1.5 cursor-pointer border border-[#223147]"
+              title="Reset rates to ₱10.00/m³ Residential and ₱25.00/m³ Commercial"
             >
               <RotateCcw className="h-3.5 w-3.5" />
-              <span>Reset Baseline</span>
-            </button>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-1">
-            {/* Residential */}
-            <button
-              type="button"
-              onClick={() => setTargetScope('Residential')}
-              className={`p-4 rounded-2xl border text-left transition cursor-pointer flex flex-col justify-between ${
-                targetScope === 'Residential'
-                  ? 'bg-emerald-950/70 border-emerald-500 ring-2 ring-emerald-500/40 shadow-lg'
-                  : 'bg-slate-950/80 border-slate-800 hover:border-slate-700 opacity-75 hover:opacity-100'
-              }`}
-            >
-              <div>
-                <div className="flex items-center justify-between mb-1">
-                  <span className="inline-flex items-center space-x-1.5 text-xs font-black text-emerald-300">
-                    <Home className="h-4 w-4 text-emerald-400" />
-                    <span>Residential Accounts</span>
-                  </span>
-                  {targetScope === 'Residential' && <Check className="h-4 w-4 text-emerald-400" />}
-                </div>
-                <p className="text-[11px] text-slate-300 leading-snug">
-                  Regular domestic community connections ({residentialConsumersCount} registered accounts).
-                </p>
-              </div>
-              <div className="mt-3 pt-2 border-t border-emerald-900/60 flex items-center justify-between text-xs font-mono font-bold text-emerald-300">
-                <span>Proposed Base:</span>
-                <span>₱{effectiveResRate.toFixed(2)}/m³</span>
-              </div>
-            </button>
-
-            {/* Commercial */}
-            <button
-              type="button"
-              onClick={() => setTargetScope('Commercial')}
-              className={`p-4 rounded-2xl border text-left transition cursor-pointer flex flex-col justify-between ${
-                targetScope === 'Commercial'
-                  ? 'bg-blue-950/70 border-blue-500 ring-2 ring-blue-500/40 shadow-lg'
-                  : 'bg-slate-950/80 border-slate-800 hover:border-slate-700 opacity-75 hover:opacity-100'
-              }`}
-            >
-              <div>
-                <div className="flex items-center justify-between mb-1">
-                  <span className="inline-flex items-center space-x-1.5 text-xs font-black text-blue-300">
-                    <Building2 className="h-4 w-4 text-blue-400" />
-                    <span>Commercial Accounts</span>
-                  </span>
-                  {targetScope === 'Commercial' && <Check className="h-4 w-4 text-blue-400" />}
-                </div>
-                <p className="text-[11px] text-slate-300 leading-snug">
-                  Private enterprises & high-volume commercial accounts ({commercialConsumersCount} registered accounts).
-                </p>
-              </div>
-              <div className="mt-3 pt-2 border-t border-blue-900/60 flex items-center justify-between text-xs font-mono font-bold text-blue-300">
-                <span>Proposed Base:</span>
-                <span>₱{effectiveCommRate.toFixed(2)}/m³</span>
-              </div>
-            </button>
-
-            {/* Both */}
-            <button
-              type="button"
-              onClick={() => setTargetScope('both')}
-              className={`p-4 rounded-2xl border text-left transition cursor-pointer flex flex-col justify-between ${
-                targetScope === 'both'
-                  ? 'bg-purple-950/70 border-purple-500 ring-2 ring-purple-500/40 shadow-lg'
-                  : 'bg-slate-950/80 border-slate-800 hover:border-slate-700 opacity-75 hover:opacity-100'
-              }`}
-            >
-              <div>
-                <div className="flex items-center justify-between mb-1">
-                  <span className="inline-flex items-center space-x-1.5 text-xs font-black text-purple-300">
-                    <Layers className="h-4 w-4 text-purple-400" />
-                    <span>Both Classifications</span>
-                  </span>
-                  {targetScope === 'both' && <Check className="h-4 w-4 text-purple-400" />}
-                </div>
-                <p className="text-[11px] text-slate-300 leading-snug">
-                  Apply proportional adjustment to both Residential and Commercial tiers simultaneously.
-                </p>
-              </div>
-              <div className="mt-3 pt-2 border-t border-purple-900/60 flex items-center justify-between text-xs font-mono font-bold text-purple-300">
-                <span>Dual Scope:</span>
-                <span>Res ₱{effectiveResRate.toFixed(2)} • Comm ₱{effectiveCommRate.toFixed(2)}</span>
-              </div>
+              <span>Reset Default</span>
             </button>
           </div>
         </div>
 
-        {/* STEP 2: Adjustment Mode (Quick Hike vs Direct Bracket Tuning) */}
-        <div className="space-y-4 pb-5 border-b border-slate-800">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div>
-              <div className="flex items-center space-x-2">
-                <span className="h-6 w-6 rounded-full bg-blue-600 text-white font-black text-xs flex items-center justify-center">2</span>
-                <h3 className="text-sm font-black text-white uppercase tracking-wider">
-                  Set Your Adjustment Values
-                </h3>
+        {/* Clickable 3-Step Navigation Strip */}
+        <div className="grid grid-cols-3 gap-2 pt-3 border-t border-[#223147]">
+          <button
+            type="button"
+            onClick={() => scrollToStep(step1Ref)}
+            className="flex items-center gap-2.5 p-2.5 rounded-xl bg-[#0E1626] hover:bg-[#152238] border border-[#223147] text-left transition cursor-pointer"
+          >
+            <span className="h-6 w-6 rounded-full bg-blue-600 text-white font-black text-xs flex items-center justify-center shrink-0">
+              1
+            </span>
+            <div className="min-w-0">
+              <span className="text-[10px] text-slate-400 uppercase font-bold block">Who</span>
+              <span className="text-xs font-bold text-slate-100 truncate block">
+                {targetScope === 'both' ? 'Res & Comm' : targetScope}
+              </span>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => scrollToStep(step2Ref)}
+            className="flex items-center gap-2.5 p-2.5 rounded-xl bg-[#0E1626] hover:bg-[#152238] border border-[#223147] text-left transition cursor-pointer"
+          >
+            <span className="h-6 w-6 rounded-full bg-blue-600 text-white font-black text-xs flex items-center justify-center shrink-0">
+              2
+            </span>
+            <div className="min-w-0">
+              <span className="text-[10px] text-slate-400 uppercase font-bold block">New Rate</span>
+              <span className="text-xs font-bold text-emerald-400 font-mono truncate block">
+                {targetScope === 'Commercial'
+                  ? `₱${effectiveCommRate.toFixed(2)}/m³`
+                  : targetScope === 'both'
+                    ? `₱${effectiveResRate.toFixed(2)} / ₱${effectiveCommRate.toFixed(2)}`
+                    : `₱${effectiveResRate.toFixed(2)}/m³`}
+              </span>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => scrollToStep(step3Ref)}
+            className="flex items-center gap-2.5 p-2.5 rounded-xl bg-[#0E1626] hover:bg-[#152238] border border-[#223147] text-left transition cursor-pointer"
+          >
+            <span className="h-6 w-6 rounded-full bg-blue-600 text-white font-black text-xs flex items-center justify-center shrink-0">
+              3
+            </span>
+            <div className="min-w-0">
+              <span className="text-[10px] text-slate-400 uppercase font-bold block">Publish</span>
+              <span className="text-xs font-bold text-slate-100 truncate block">
+                {formConfig.effectiveDate || 'Set Date'}
+              </span>
+            </div>
+          </button>
+        </div>
+      </div>
+
+      {/* Main 2-Column Guided Layout */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+        {/* LEFT COLUMN (7 Cols): Steps 1, 2, 3 */}
+        <div className="lg:col-span-7 space-y-5">
+          {/* STEP 1: Choose Consumer Group */}
+          <div
+            ref={step1Ref}
+            className="bg-[#131D2E] border border-[#223147] rounded-2xl p-5 space-y-3.5"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <span className="h-6 w-6 rounded-full bg-blue-600 text-white font-black text-xs flex items-center justify-center shrink-0">
+                  1
+                </span>
+                <div>
+                  <h3 className="text-sm font-black text-slate-100">
+                    Choose Consumer Group
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    Select which accounts will use the updated rate.
+                  </p>
+                </div>
               </div>
-              <p className="text-xs text-slate-400 mt-1">
-                Use the Quick Hike tool or switch to Manual Tier Tuning for precise bracket control.
-              </p>
             </div>
 
-            <div className="inline-flex p-1 bg-slate-950 rounded-xl border border-slate-800 self-start sm:self-auto">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              {/* Residential */}
               <button
                 type="button"
-                onClick={() => setAdjustmentMode('quick')}
-                className={`px-3.5 py-1.5 rounded-lg text-xs font-black transition cursor-pointer flex items-center space-x-1.5 ${
-                  adjustmentMode === 'quick' ? 'bg-blue-600 text-white shadow-xs' : 'text-slate-400 hover:text-white'
+                onClick={() => handleSelectScope('Residential')}
+                className={`p-3.5 rounded-xl border text-left transition cursor-pointer flex flex-col justify-between ${
+                  targetScope === 'Residential'
+                    ? 'bg-emerald-950/60 border-emerald-500 ring-1 ring-emerald-500/40'
+                    : 'bg-[#0E1626] border-[#223147] hover:bg-[#152238]'
                 }`}
               >
-                <Zap className="h-3.5 w-3.5" />
-                <span>Quick Hike</span>
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-black text-emerald-300">
+                      <Home className="h-3.5 w-3.5 text-emerald-400" />
+                      <span>Residential</span>
+                    </span>
+                    {targetScope === 'Residential' && (
+                      <Check className="h-4 w-4 text-emerald-400 shrink-0" />
+                    )}
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    {residentialConsumersCount} accounts
+                  </p>
+                </div>
+                <div className="mt-2.5 pt-2 border-t border-[#223147] flex items-center justify-between text-xs font-mono">
+                  <span className="text-slate-400">₱{activeResRate.toFixed(2)}</span>
+                  <ArrowRight className="h-3 w-3 text-slate-500" />
+                  <span className="font-bold text-emerald-300">₱{effectiveResRate.toFixed(2)}</span>
+                </div>
               </button>
+
+              {/* Commercial */}
               <button
                 type="button"
-                onClick={() => setAdjustmentMode('manual')}
-                className={`px-3.5 py-1.5 rounded-lg text-xs font-black transition cursor-pointer flex items-center space-x-1.5 ${
-                  adjustmentMode === 'manual' ? 'bg-blue-600 text-white shadow-xs' : 'text-slate-400 hover:text-white'
+                onClick={() => handleSelectScope('Commercial')}
+                className={`p-3.5 rounded-xl border text-left transition cursor-pointer flex flex-col justify-between ${
+                  targetScope === 'Commercial'
+                    ? 'bg-blue-950/60 border-blue-500 ring-1 ring-blue-500/40'
+                    : 'bg-[#0E1626] border-[#223147] hover:bg-[#152238]'
                 }`}
               >
-                <Sliders className="h-3.5 w-3.5" />
-                <span>Manual Bracket Tuning</span>
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-black text-blue-300">
+                      <Building2 className="h-3.5 w-3.5 text-blue-400" />
+                      <span>Commercial</span>
+                    </span>
+                    {targetScope === 'Commercial' && (
+                      <Check className="h-4 w-4 text-blue-400 shrink-0" />
+                    )}
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    {commercialConsumersCount} accounts
+                  </p>
+                </div>
+                <div className="mt-2.5 pt-2 border-t border-[#223147] flex items-center justify-between text-xs font-mono">
+                  <span className="text-slate-400">₱{activeCommRate.toFixed(2)}</span>
+                  <ArrowRight className="h-3 w-3 text-slate-500" />
+                  <span className="font-bold text-blue-300">₱{effectiveCommRate.toFixed(2)}</span>
+                </div>
+              </button>
+
+              {/* Both */}
+              <button
+                type="button"
+                onClick={() => handleSelectScope('both')}
+                className={`p-3.5 rounded-xl border text-left transition cursor-pointer flex flex-col justify-between ${
+                  targetScope === 'both'
+                    ? 'bg-purple-950/60 border-purple-500 ring-1 ring-purple-500/40'
+                    : 'bg-[#0E1626] border-[#223147] hover:bg-[#152238]'
+                }`}
+              >
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-black text-purple-300">
+                      <Layers className="h-3.5 w-3.5 text-purple-400" />
+                      <span>Both Groups</span>
+                    </span>
+                    {targetScope === 'both' && (
+                      <Check className="h-4 w-4 text-purple-400 shrink-0" />
+                    )}
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    {residentialConsumersCount + commercialConsumersCount} total accounts
+                  </p>
+                </div>
+                <div className="mt-2.5 pt-2 border-t border-[#223147] text-[11px] font-mono font-bold text-purple-300 truncate">
+                  Res ₱{effectiveResRate.toFixed(2)} · Comm ₱{effectiveCommRate.toFixed(2)}
+                </div>
               </button>
             </div>
           </div>
 
-          {adjustmentMode === 'quick' ? (
-            /* Quick Hike Mode */
-            <div className="bg-slate-950 p-5 rounded-2xl border border-slate-800 space-y-4">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-xs font-bold text-slate-300">Adjustment Type:</span>
-                <div className="inline-flex p-1 bg-slate-900 rounded-xl border border-slate-800">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setQuickType('flat_m3');
-                      applyQuickFlatHike(quickFlatValue);
-                    }}
-                    className={`px-3 py-1 rounded-lg text-xs font-black transition cursor-pointer flex items-center space-x-1 ${
-                      quickType === 'flat_m3' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    <PhilippinePeso className="h-3.5 w-3.5" />
-                    <span>Flat Increase (+₱/m³)</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setQuickType('percentage');
-                      applyQuickPercentHike(quickPercentValue);
-                    }}
-                    className={`px-3 py-1 rounded-lg text-xs font-black transition cursor-pointer flex items-center space-x-1 ${
-                      quickType === 'percentage' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    <Percent className="h-3.5 w-3.5" />
-                    <span>Percentage (+%)</span>
-                  </button>
-                </div>
+          {/* STEP 2: Set Rate Change */}
+          <div
+            ref={step2Ref}
+            className="bg-[#131D2E] border border-[#223147] rounded-2xl p-5 space-y-4"
+          >
+            <div className="flex items-center gap-2.5">
+              <span className="h-6 w-6 rounded-full bg-blue-600 text-white font-black text-xs flex items-center justify-center shrink-0">
+                2
+              </span>
+              <div>
+                <h3 className="text-sm font-black text-slate-100">
+                  Set Rate Adjustment
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Pick a quick preset or edit each consumption bracket directly.
+                </p>
               </div>
+            </div>
 
-              {quickType === 'flat_m3' ? (
-                <div className="space-y-3">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs text-slate-400">Quick Presets:</span>
-                    {[1.00, 1.50, 2.00, 3.00, 5.00].map(amt => (
+            {/* Single Clean 3-Way Method Selector */}
+            <div className="grid grid-cols-3 gap-1.5 p-1 bg-[#0E1626] rounded-xl border border-[#223147]">
+              <button
+                type="button"
+                onClick={() => handleSelectMethod('flat_m3')}
+                className={`py-2 px-2.5 rounded-lg text-xs font-bold transition cursor-pointer flex items-center justify-center gap-1.5 ${
+                  inputMethod === 'flat_m3'
+                    ? 'bg-emerald-600 text-white shadow-xs'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <PhilippinePeso className="h-3.5 w-3.5 shrink-0" />
+                <span>Add +₱/m³</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSelectMethod('percentage')}
+                className={`py-2 px-2.5 rounded-lg text-xs font-bold transition cursor-pointer flex items-center justify-center gap-1.5 ${
+                  inputMethod === 'percentage'
+                    ? 'bg-blue-600 text-white shadow-xs'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Percent className="h-3.5 w-3.5 shrink-0" />
+                <span>Add +%</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSelectMethod('manual')}
+                className={`py-2 px-2.5 rounded-lg text-xs font-bold transition cursor-pointer flex items-center justify-center gap-1.5 ${
+                  inputMethod === 'manual'
+                    ? 'bg-indigo-600 text-white shadow-xs'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Sliders className="h-3.5 w-3.5 shrink-0" />
+                <span>Custom Tiers</span>
+              </button>
+            </div>
+
+            {/* Method A: Flat Increase */}
+            {inputMethod === 'flat_m3' && (
+              <div className="bg-[#0E1626] border border-[#223147] rounded-xl p-4 space-y-3.5">
+                <div>
+                  <span className="text-[11px] font-bold text-slate-400 uppercase block mb-2">
+                    Quick Increase Presets
+                  </span>
+                  <div className="flex flex-wrap gap-2">
+                    {[0, 0.5, 1.0, 1.5, 2.0, 3.0, 5.0].map((amt) => (
                       <button
                         key={`preset-${amt}`}
                         type="button"
-                        onClick={() => applyQuickFlatHike(amt)}
-                        className={`px-3 py-1.5 rounded-xl text-xs font-mono font-bold transition cursor-pointer border ${
-                          quickFlatValue === amt 
-                            ? 'bg-emerald-600 text-white border-emerald-500 shadow-xs' 
-                            : 'bg-slate-900 text-slate-300 hover:bg-slate-800 border-slate-700'
+                        onClick={() => recomputeQuickFlat(amt, targetScope)}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-mono font-bold transition cursor-pointer border ${
+                          quickFlatValue === amt
+                            ? 'bg-emerald-600 text-white border-emerald-500'
+                            : 'bg-[#131D2E] text-slate-300 hover:bg-[#152238] border-[#223147]'
                         }`}
                       >
-                        +₱{amt.toFixed(2)}/m³
+                        {amt === 0 ? 'No Change (₱0)' : `+₱${amt.toFixed(2)}/m³`}
                       </button>
                     ))}
                   </div>
+                </div>
 
-                  <div className="flex items-center space-x-2 max-w-xs">
-                    <span className="text-xs text-slate-400 font-bold whitespace-nowrap">Custom Amount:</span>
-                    <div className="flex items-center bg-slate-900 border border-slate-700 rounded-xl px-3 py-1.5 flex-1">
-                      <span className="text-xs font-bold text-slate-400 mr-1.5">₱</span>
-                      <input
-                        type="number"
-                        step="0.25"
-                        min="0"
-                        max="100"
-                        value={quickFlatValue}
-                        onChange={(e) => applyQuickFlatHike(Number(e.target.value) || 0)}
-                        className="w-full text-xs font-mono font-bold text-white bg-transparent focus:outline-hidden"
-                      />
-                      <span className="text-xs text-slate-400 font-mono">/m³</span>
-                    </div>
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-[#223147]">
+                  <label className="text-xs font-bold text-slate-300">
+                    Or enter custom ₱ per m³ increase:
+                  </label>
+                  <div className="flex items-center bg-[#131D2E] border border-[#273852] rounded-xl px-3 py-2 w-full sm:w-44">
+                    <span className="text-xs font-bold text-slate-400 mr-1.5">₱</span>
+                    <input
+                      type="number"
+                      step="0.25"
+                      min="-50"
+                      max="200"
+                      value={quickFlatValue}
+                      onChange={(e) => recomputeQuickFlat(Number(e.target.value) || 0, targetScope)}
+                      className="w-full text-sm font-mono font-bold text-slate-100 bg-transparent focus:outline-hidden"
+                    />
+                    <span className="text-xs text-slate-400 font-mono ml-1">/m³</span>
                   </div>
                 </div>
-              ) : (
-                <div className="space-y-3">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs text-slate-400">Quick Presets:</span>
-                    {[5, 10, 15, 20, 25].map(pct => (
+              </div>
+            )}
+
+            {/* Method B: Percentage Increase */}
+            {inputMethod === 'percentage' && (
+              <div className="bg-[#0E1626] border border-[#223147] rounded-xl p-4 space-y-3.5">
+                <div>
+                  <span className="text-[11px] font-bold text-slate-400 uppercase block mb-2">
+                    Quick Percentage Presets
+                  </span>
+                  <div className="flex flex-wrap gap-2">
+                    {[5, 10, 15, 20, 25].map((pct) => (
                       <button
                         key={`preset-pct-${pct}`}
                         type="button"
-                        onClick={() => applyQuickPercentHike(pct)}
-                        className={`px-3 py-1.5 rounded-xl text-xs font-mono font-bold transition cursor-pointer border ${
-                          quickPercentValue === pct 
-                            ? 'bg-blue-600 text-white border-blue-500 shadow-xs' 
-                            : 'bg-slate-900 text-slate-300 hover:bg-slate-800 border-slate-700'
+                        onClick={() => recomputeQuickPercent(pct, targetScope)}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-mono font-bold transition cursor-pointer border ${
+                          quickPercentValue === pct
+                            ? 'bg-blue-600 text-white border-blue-500'
+                            : 'bg-[#131D2E] text-slate-300 hover:bg-[#152238] border-[#223147]'
                         }`}
                       >
                         +{pct}%
                       </button>
                     ))}
                   </div>
+                </div>
 
-                  <div className="flex items-center space-x-2 max-w-xs">
-                    <span className="text-xs text-slate-400 font-bold whitespace-nowrap">Custom Percentage:</span>
-                    <div className="flex items-center bg-slate-900 border border-slate-700 rounded-xl px-3 py-1.5 flex-1">
-                      <span className="text-xs font-bold text-slate-400 mr-1.5">+</span>
-                      <input
-                        type="number"
-                        step="1"
-                        min="1"
-                        max="100"
-                        value={quickPercentValue}
-                        onChange={(e) => applyQuickPercentHike(Number(e.target.value) || 0)}
-                        className="w-full text-xs font-mono font-bold text-white bg-transparent focus:outline-hidden"
-                      />
-                      <span className="text-xs text-slate-400 font-mono">%</span>
-                    </div>
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-[#223147]">
+                  <label className="text-xs font-bold text-slate-300">
+                    Or enter custom % increase:
+                  </label>
+                  <div className="flex items-center bg-[#131D2E] border border-[#273852] rounded-xl px-3 py-2 w-full sm:w-44">
+                    <span className="text-xs font-bold text-slate-400 mr-1.5">+</span>
+                    <input
+                      type="number"
+                      step="1"
+                      min="-50"
+                      max="200"
+                      value={quickPercentValue}
+                      onChange={(e) => recomputeQuickPercent(Number(e.target.value) || 0, targetScope)}
+                      className="w-full text-sm font-mono font-bold text-slate-100 bg-transparent focus:outline-hidden"
+                    />
+                    <span className="text-xs text-slate-400 font-mono ml-1">%</span>
                   </div>
                 </div>
-              )}
+              </div>
+            )}
+
+            {/* Method C: Direct Tier Bracket Editing */}
+            {inputMethod === 'manual' && (
+              <div className="bg-[#0E1626] border border-[#223147] rounded-xl p-4 space-y-4">
+                {(targetScope === 'both' || targetScope === 'Residential') && (
+                  <div className="space-y-2">
+                    <span className="text-xs font-black text-emerald-400 flex items-center gap-1.5">
+                      <Home className="h-3.5 w-3.5" />
+                      <span>Residential Brackets (₱/m³)</span>
+                    </span>
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs font-mono">
+                      {[
+                        { label: '0–10 m³', key: 'base' as const, cur: activeResRate, val: effectiveResRate },
+                        { label: '11–20 m³', key: 'tier1_rate' as const, cur: activeTariff.residential.tier1_rate, val: formConfig.residential.tier1_rate },
+                        { label: '21–30 m³', key: 'tier2_rate' as const, cur: activeTariff.residential.tier2_rate, val: formConfig.residential.tier2_rate },
+                        { label: '31–40 m³', key: 'tier3_rate' as const, cur: activeTariff.residential.tier3_rate, val: formConfig.residential.tier3_rate },
+                        { label: '41+ m³', key: 'tier4_rate' as const, cur: activeTariff.residential.tier4_rate, val: formConfig.residential.tier4_rate },
+                      ].map((tier) => (
+                        <div key={tier.label} className="p-2.5 bg-[#131D2E] rounded-xl border border-[#223147]">
+                          <span className="text-[10px] text-slate-400 block font-sans">{tier.label}</span>
+                          <span className="text-[10px] text-slate-500 block">Now: ₱{tier.cur.toFixed(2)}</span>
+                          <input
+                            type="number"
+                            step="0.25"
+                            min="0"
+                            value={tier.val}
+                            onChange={(e) => {
+                              const num = Math.max(0, Number(e.target.value) || 0);
+                              setFormConfig((prev) => ({
+                                ...prev,
+                                residential:
+                                  tier.key === 'base'
+                                    ? { ...prev.residential, ratePerM3: num, baseMinCharge: num }
+                                    : { ...prev.residential, [tier.key]: num },
+                              }));
+                            }}
+                            className="w-full font-bold text-emerald-300 bg-[#0B0F19] border border-[#273852] rounded-lg px-2 py-1 mt-1 focus:outline-hidden focus:border-emerald-500"
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {(targetScope === 'both' || targetScope === 'Commercial') && (
+                  <div className="space-y-2 pt-2 border-t border-[#223147]">
+                    <span className="text-xs font-black text-blue-400 flex items-center gap-1.5">
+                      <Building2 className="h-3.5 w-3.5" />
+                      <span>Commercial Brackets (₱/m³)</span>
+                    </span>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs font-mono">
+                      {[
+                        { label: '0–10 m³', key: 'base' as const, cur: activeCommRate, val: effectiveCommRate },
+                        { label: '11–20 m³', key: 'tier1_rate' as const, cur: activeTariff.commercial.tier1_rate, val: formConfig.commercial.tier1_rate },
+                        { label: '21–30 m³', key: 'tier2_rate' as const, cur: activeTariff.commercial.tier2_rate, val: formConfig.commercial.tier2_rate },
+                        { label: '31–40 m³', key: 'tier3_rate' as const, cur: activeTariff.commercial.tier3_rate, val: formConfig.commercial.tier3_rate },
+                        { label: '41–50 m³', key: 'tier4_rate' as const, cur: activeTariff.commercial.tier4_rate, val: formConfig.commercial.tier4_rate },
+                        { label: '51+ m³', key: 'tier5_rate' as const, cur: activeTariff.commercial.tier5_rate, val: formConfig.commercial.tier5_rate },
+                      ].map((tier) => (
+                        <div key={tier.label} className="p-2.5 bg-[#131D2E] rounded-xl border border-[#223147]">
+                          <span className="text-[10px] text-slate-400 block font-sans">{tier.label}</span>
+                          <span className="text-[10px] text-slate-500 block">Now: ₱{tier.cur.toFixed(2)}</span>
+                          <input
+                            type="number"
+                            step="0.50"
+                            min="0"
+                            value={tier.val}
+                            onChange={(e) => {
+                              const num = Math.max(0, Number(e.target.value) || 0);
+                              setFormConfig((prev) => ({
+                                ...prev,
+                                commercial:
+                                  tier.key === 'base'
+                                    ? { ...prev.commercial, ratePerM3: num, baseMinCharge: num }
+                                    : { ...prev.commercial, [tier.key]: num },
+                              }));
+                            }}
+                            className="w-full font-bold text-blue-300 bg-[#0B0F19] border border-[#273852] rounded-lg px-2 py-1 mt-1 focus:outline-hidden focus:border-blue-500"
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* STEP 3: Effective Date, Resolution & Notifications */}
+          <div
+            ref={step3Ref}
+            className="bg-[#131D2E] border border-[#223147] rounded-2xl p-5 space-y-4"
+          >
+            <div className="flex items-center gap-2.5">
+              <span className="h-6 w-6 rounded-full bg-blue-600 text-white font-black text-xs flex items-center justify-center shrink-0">
+                3
+              </span>
+              <div>
+                <h3 className="text-sm font-black text-slate-100">
+                  Schedule &amp; Consumer Notices
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Confirm effective date, resolution number, and automatic consumer advisories.
+                </p>
+              </div>
             </div>
-          ) : (
-            /* Manual Bracket Tuning Mode */
-            <div className="bg-slate-950 p-4 sm:p-5 rounded-2xl border border-slate-800 space-y-4">
-              <div className="text-xs font-bold text-slate-300">
-                Direct Bracket Rates for <strong className="text-white uppercase">{targetScope}</strong>:
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label
+                  htmlFor={formEffectiveDateId}
+                  className="flex items-center gap-1.5 text-[11px] font-bold text-slate-300 uppercase mb-1.5"
+                >
+                  <Calendar className="h-3.5 w-3.5 text-sky-400" />
+                  <span>Effective Date</span>
+                </label>
+                <input
+                  id={formEffectiveDateId}
+                  type="text"
+                  value={formConfig.effectiveDate}
+                  onChange={(e) => setFormConfig({ ...formConfig, effectiveDate: e.target.value })}
+                  className="w-full px-3 py-2.5 bg-[#0E1626] border border-[#273852] rounded-xl text-xs font-bold text-slate-100 focus:outline-hidden focus:border-blue-500"
+                />
               </div>
 
-              {(targetScope === 'both' || targetScope === 'Residential') && (
-                <div className="space-y-2">
-                  <span className="text-[11px] font-black uppercase text-emerald-400 tracking-wider flex items-center gap-1.5">
-                    <Home className="h-3.5 w-3.5" />
-                    <span>Residential Rates (₱/m³)</span>
-                  </span>
-                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 font-mono text-xs">
-                    <div className="p-2.5 bg-slate-900 rounded-xl border border-slate-800">
-                      <span className="text-[10px] text-slate-400 block font-sans">0–10 m³ Base</span>
-                      <input
-                        type="number"
-                        step="0.25"
-                        value={formConfig.residential.ratePerM3 ?? formConfig.residential.baseMinCharge}
-                        onChange={(e) => {
-                          const val = Number(e.target.value) || 0;
-                          setFormConfig({
-                            ...formConfig,
-                            residential: { ...formConfig.residential, ratePerM3: val, baseMinCharge: val }
-                          });
-                        }}
-                        className="w-full font-bold text-emerald-300 bg-transparent focus:outline-hidden mt-1"
-                      />
-                    </div>
-                    <div className="p-2.5 bg-slate-900 rounded-xl border border-slate-800">
-                      <span className="text-[10px] text-slate-400 block font-sans">11–20 m³</span>
-                      <input
-                        type="number"
-                        step="0.25"
-                        value={formConfig.residential.tier1_rate}
-                        onChange={(e) => setFormConfig({
-                          ...formConfig,
-                          residential: { ...formConfig.residential, tier1_rate: Number(e.target.value) || 0 }
-                        })}
-                        className="w-full font-bold text-emerald-300 bg-transparent focus:outline-hidden mt-1"
-                      />
-                    </div>
-                    <div className="p-2.5 bg-slate-900 rounded-xl border border-slate-800">
-                      <span className="text-[10px] text-slate-400 block font-sans">21–30 m³</span>
-                      <input
-                        type="number"
-                        step="0.25"
-                        value={formConfig.residential.tier2_rate}
-                        onChange={(e) => setFormConfig({
-                          ...formConfig,
-                          residential: { ...formConfig.residential, tier2_rate: Number(e.target.value) || 0 }
-                        })}
-                        className="w-full font-bold text-emerald-300 bg-transparent focus:outline-hidden mt-1"
-                      />
-                    </div>
-                    <div className="p-2.5 bg-slate-900 rounded-xl border border-slate-800">
-                      <span className="text-[10px] text-slate-400 block font-sans">31–40 m³</span>
-                      <input
-                        type="number"
-                        step="0.25"
-                        value={formConfig.residential.tier3_rate}
-                        onChange={(e) => setFormConfig({
-                          ...formConfig,
-                          residential: { ...formConfig.residential, tier3_rate: Number(e.target.value) || 0 }
-                        })}
-                        className="w-full font-bold text-emerald-300 bg-transparent focus:outline-hidden mt-1"
-                      />
-                    </div>
-                    <div className="p-2.5 bg-slate-900 rounded-xl border border-slate-800">
-                      <span className="text-[10px] text-slate-400 block font-sans">41+ m³</span>
-                      <input
-                        type="number"
-                        step="0.25"
-                        value={formConfig.residential.tier4_rate}
-                        onChange={(e) => setFormConfig({
-                          ...formConfig,
-                          residential: { ...formConfig.residential, tier4_rate: Number(e.target.value) || 0 }
-                        })}
-                        className="w-full font-bold text-emerald-300 bg-transparent focus:outline-hidden mt-1"
-                      />
-                    </div>
-                  </div>
-                </div>
-              )}
+              <div>
+                <label
+                  htmlFor={formResolutionNumberId}
+                  className="flex items-center gap-1.5 text-[11px] font-bold text-slate-300 uppercase mb-1.5"
+                >
+                  <FileText className="h-3.5 w-3.5 text-sky-400" />
+                  <span>Board Resolution #</span>
+                </label>
+                <input
+                  id={formResolutionNumberId}
+                  type="text"
+                  value={formConfig.resolutionNumber}
+                  onChange={(e) => setFormConfig({ ...formConfig, resolutionNumber: e.target.value })}
+                  className="w-full px-3 py-2.5 bg-[#0E1626] border border-[#273852] rounded-xl text-xs font-mono font-bold text-slate-100 focus:outline-hidden focus:border-blue-500"
+                />
+              </div>
+            </div>
 
-              {(targetScope === 'both' || targetScope === 'Commercial') && (
-                <div className="space-y-2 pt-2">
-                  <span className="text-[11px] font-black uppercase text-blue-400 tracking-wider flex items-center gap-1.5">
-                    <Building2 className="h-3.5 w-3.5" />
-                    <span>Commercial Rates (₱/m³)</span>
-                  </span>
-                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 font-mono text-xs">
-                    <div className="p-2.5 bg-slate-900 rounded-xl border border-slate-800">
-                      <span className="text-[10px] text-slate-400 block font-sans">0–10 m³ Base</span>
-                      <input
-                        type="number"
-                        step="0.50"
-                        value={formConfig.commercial.ratePerM3 ?? formConfig.commercial.baseMinCharge}
-                        onChange={(e) => {
-                          const val = Number(e.target.value) || 0;
-                          setFormConfig({
-                            ...formConfig,
-                            commercial: { ...formConfig.commercial, ratePerM3: val, baseMinCharge: val }
-                          });
-                        }}
-                        className="w-full font-bold text-blue-300 bg-transparent focus:outline-hidden mt-1"
-                      />
-                    </div>
-                    <div className="p-2.5 bg-slate-900 rounded-xl border border-slate-800">
-                      <span className="text-[10px] text-slate-400 block font-sans">11–20 m³</span>
-                      <input
-                        type="number"
-                        step="0.50"
-                        value={formConfig.commercial.tier1_rate}
-                        onChange={(e) => setFormConfig({
-                          ...formConfig,
-                          commercial: { ...formConfig.commercial, tier1_rate: Number(e.target.value) || 0 }
-                        })}
-                        className="w-full font-bold text-blue-300 bg-transparent focus:outline-hidden mt-1"
-                      />
-                    </div>
-                    <div className="p-2.5 bg-slate-900 rounded-xl border border-slate-800">
-                      <span className="text-[10px] text-slate-400 block font-sans">21–30 m³</span>
-                      <input
-                        type="number"
-                        step="0.50"
-                        value={formConfig.commercial.tier2_rate}
-                        onChange={(e) => setFormConfig({
-                          ...formConfig,
-                          commercial: { ...formConfig.commercial, tier2_rate: Number(e.target.value) || 0 }
-                        })}
-                        className="w-full font-bold text-blue-300 bg-transparent focus:outline-hidden mt-1"
-                      />
-                    </div>
-                    <div className="p-2.5 bg-slate-900 rounded-xl border border-slate-800">
-                      <span className="text-[10px] text-slate-400 block font-sans">31–40 m³</span>
-                      <input
-                        type="number"
-                        step="0.50"
-                        value={formConfig.commercial.tier3_rate}
-                        onChange={(e) => setFormConfig({
-                          ...formConfig,
-                          commercial: { ...formConfig.commercial, tier3_rate: Number(e.target.value) || 0 }
-                        })}
-                        className="w-full font-bold text-blue-300 bg-transparent focus:outline-hidden mt-1"
-                      />
-                    </div>
-                    <div className="p-2.5 bg-slate-900 rounded-xl border border-slate-800">
-                      <span className="text-[10px] text-slate-400 block font-sans">41+ m³</span>
-                      <input
-                        type="number"
-                        step="0.50"
-                        value={formConfig.commercial.tier4_rate}
-                        onChange={(e) => setFormConfig({
-                          ...formConfig,
-                          commercial: { ...formConfig.commercial, tier4_rate: Number(e.target.value) || 0 }
-                        })}
-                        className="w-full font-bold text-blue-300 bg-transparent focus:outline-hidden mt-1"
-                      />
-                    </div>
-                  </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <label className="p-3 bg-[#0E1626] border border-[#223147] rounded-xl flex items-start gap-2.5 cursor-pointer hover:bg-[#152238] transition">
+                <input
+                  type="checkbox"
+                  checked={notifyAllConsumers}
+                  onChange={(e) => setNotifyAllConsumers(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded-sm accent-emerald-500"
+                />
+                <span className="text-xs text-slate-300 leading-snug flex items-start gap-1.5">
+                  <Bell className="h-3.5 w-3.5 text-emerald-400 shrink-0 mt-0.5" />
+                  <span>Notify affected consumers in-app</span>
+                </span>
+              </label>
+
+              <label className="p-3 bg-[#0E1626] border border-[#223147] rounded-xl flex items-start gap-2.5 cursor-pointer hover:bg-[#152238] transition">
+                <input
+                  type="checkbox"
+                  checked={postAnnouncement}
+                  onChange={(e) => setPostAnnouncement(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded-sm accent-blue-500"
+                />
+                <span className="text-xs text-slate-300 leading-snug flex items-start gap-1.5">
+                  <Megaphone className="h-3.5 w-3.5 text-blue-400 shrink-0 mt-0.5" />
+                  <span>Post public announcement bulletin</span>
+                </span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        {/* RIGHT COLUMN (5 Cols): Sticky Live Bill Impact Calculator & Apply Button */}
+        <div className="lg:col-span-5 lg:sticky lg:top-24 space-y-4">
+          <div className="bg-[#131D2E] border border-[#223147] rounded-2xl p-5 shadow-xl space-y-4">
+            <div className="flex items-center justify-between gap-2 border-b border-[#223147] pb-3">
+              <div className="flex items-center gap-2">
+                <div className="p-2 bg-blue-950/70 border border-blue-500/30 rounded-xl text-blue-400">
+                  <TrendingUp className="h-4 w-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-black text-slate-100">Live Bill Impact Preview</h3>
+                  <p className="text-[11px] text-slate-400">Test any cubic meter usage before applying</p>
+                </div>
+              </div>
+
+              {targetScope === 'both' && (
+                <div className="inline-flex p-0.5 bg-[#0E1626] border border-[#223147] rounded-lg text-[10px] font-bold">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewClass('Residential')}
+                    className={`px-2 py-1 rounded-md cursor-pointer transition ${
+                      previewClass === 'Residential'
+                        ? 'bg-emerald-600 text-white'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Res
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewClass('Commercial')}
+                    className={`px-2 py-1 rounded-md cursor-pointer transition ${
+                      previewClass === 'Commercial'
+                        ? 'bg-blue-600 text-white'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Comm
+                  </button>
                 </div>
               )}
             </div>
-          )}
-        </div>
 
-        {/* STEP 3: Live Bill Impact Simulator & Comparison */}
-        <div className="space-y-3 pb-5 border-b border-slate-800">
-          <div className="flex items-center space-x-2">
-            <span className="h-6 w-6 rounded-full bg-blue-600 text-white font-black text-xs flex items-center justify-center">3</span>
-            <h3 className="text-sm font-black text-white uppercase tracking-wider">
-              Live Consumer Bill Impact Preview
-            </h3>
-          </div>
+            {/* Interactive Usage Quick Chips + Slider */}
+            <div className="bg-[#0E1626] border border-[#223147] rounded-xl p-3.5 space-y-3">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-slate-300 font-bold flex items-center gap-1.5">
+                  <Droplets className="h-3.5 w-3.5 text-sky-400" />
+                  <span>Sample Consumption</span>
+                </span>
+                <span className="font-mono font-black text-sky-300 text-sm">{simUsage} m³</span>
+              </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            {[10, 18, 30].map(vol => {
-              const bOld = calculateWaterTariff(vol, simClass, activeTariff);
-              const tOld = calculateFranchiseTax(bOld, activeTariff);
-              const totOld = Math.round((bOld + tOld) * 100) / 100;
+              <input
+                type="range"
+                min={1}
+                max={80}
+                value={simUsage}
+                onChange={(e) => setSimUsage(Number(e.target.value) || 10)}
+                className="w-full accent-blue-500 cursor-pointer"
+              />
 
-              const bNew = calculateWaterTariff(vol, simClass, formConfig);
-              const tNew = calculateFranchiseTax(bNew, formConfig);
-              const totNew = Math.round((bNew + tNew) * 100) / 100;
+              <div className="grid grid-cols-3 gap-1.5">
+                {[
+                  { vol: 10, label: '10 m³ Base' },
+                  { vol: 18, label: '18 m³ Avg' },
+                  { vol: 30, label: '30 m³ Heavy' },
+                ].map((sample) => (
+                  <button
+                    key={sample.vol}
+                    type="button"
+                    onClick={() => setSimUsage(sample.vol)}
+                    className={`py-1.5 px-2 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
+                      simUsage === sample.vol
+                        ? 'bg-blue-600 text-white border-blue-500'
+                        : 'bg-[#131D2E] text-slate-300 border-[#223147] hover:bg-[#152238]'
+                    }`}
+                  >
+                    {sample.label}
+                  </button>
+                ))}
+              </div>
+            </div>
 
-              const diff = Math.round((totNew - totOld) * 100) / 100;
-
-              return (
-                <div key={`sim-${vol}`} className="p-3.5 bg-slate-950 rounded-2xl border border-slate-800 space-y-2">
-                  <div className="flex justify-between items-baseline">
-                    <span className="text-xs font-bold text-white">
-                      {vol === 10 ? '10 m³ (Base Lifeline)' : vol === 18 ? '18 m³ (Avg Household)' : '30 m³ (Heavy Usage)'}
-                    </span>
-                    <span className="text-[10px] text-slate-400 font-mono">{vol} m³</span>
-                  </div>
-                  <div className="flex items-center justify-between text-xs font-mono">
-                    <span className="text-slate-400">Current: ₱{totOld.toFixed(2)}</span>
-                    <ArrowRight className="h-3.5 w-3.5 text-slate-500" />
-                    <span className="font-bold text-white">New: ₱{totNew.toFixed(2)}</span>
-                  </div>
-                  <div className="pt-1.5 border-t border-slate-800/80 flex justify-between items-center text-[11px]">
-                    <span className="text-slate-400">Net Difference:</span>
-                    <span className={`font-mono font-bold ${diff > 0 ? 'text-amber-400' : diff < 0 ? 'text-emerald-400' : 'text-slate-300'}`}>
-                      {diff >= 0 ? `+₱${diff.toFixed(2)}` : `-₱${Math.abs(diff).toFixed(2)}`}
-                    </span>
-                  </div>
+            {/* Side-by-Side Current vs Proposed Bill */}
+            <div className="bg-[#0E1626] border border-[#223147] rounded-xl p-4 space-y-2.5 text-xs">
+              <div className="flex justify-between text-slate-400">
+                <span>Water Charge ({simClass})</span>
+                <span className="font-mono">
+                  ₱{oldBase.toFixed(2)} → <strong className="text-slate-100">₱{newBase.toFixed(2)}</strong>
+                </span>
+              </div>
+              <div className="flex justify-between text-slate-400">
+                <span>2% Franchise Tax</span>
+                <span className="font-mono">
+                  ₱{oldTax.toFixed(2)} → <strong className="text-slate-100">₱{newTax.toFixed(2)}</strong>
+                </span>
+              </div>
+              <div className="pt-2.5 border-t border-[#223147] flex items-center justify-between">
+                <div>
+                  <span className="text-[10px] uppercase font-bold text-slate-400 block">
+                    Total Bill Impact
+                  </span>
+                  <span className="text-xs text-slate-400 font-mono">
+                    Current ₱{oldTotal.toFixed(2)}
+                  </span>
                 </div>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Implementation Details & Options */}
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
-          <div className="space-y-3">
-            <div>
-              <label htmlFor={formEffectiveDateId} className="block text-[11px] font-bold text-slate-300 uppercase mb-1">
-                Effective Date
-              </label>
-              <input
-                id={formEffectiveDateId}
-                type="text"
-                value={formConfig.effectiveDate}
-                onChange={(e) => setFormConfig({ ...formConfig, effectiveDate: e.target.value })}
-                className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs font-bold text-white focus:outline-hidden focus:border-blue-500"
-              />
+                <div className="text-right">
+                  <span className="text-lg font-black text-slate-100 font-mono block">
+                    ₱{newTotal.toFixed(2)}
+                  </span>
+                  <span
+                    className={`text-[11px] font-mono font-bold ${
+                      simDiff > 0
+                        ? 'text-amber-400'
+                        : simDiff < 0
+                          ? 'text-emerald-400'
+                          : 'text-slate-400'
+                    }`}
+                  >
+                    {simDiff > 0
+                      ? `+₱${simDiff.toFixed(2)} increase`
+                      : simDiff < 0
+                        ? `-₱${Math.abs(simDiff).toFixed(2)} decrease`
+                        : 'No bill change'}
+                  </span>
+                </div>
+              </div>
             </div>
 
-            <div>
-              <label htmlFor={formResolutionNumberId} className="block text-[11px] font-bold text-slate-300 uppercase mb-1">
-                Board Resolution Number
-              </label>
-              <input
-                id={formResolutionNumberId}
-                type="text"
-                value={formConfig.resolutionNumber}
-                onChange={(e) => setFormConfig({ ...formConfig, resolutionNumber: e.target.value })}
-                className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs font-mono font-bold text-white focus:outline-hidden focus:border-blue-500"
-              />
+            {/* Quick 3-Scenario Table */}
+            <div className="grid grid-cols-3 gap-2 text-center">
+              {[10, 18, 30].map((vol) => {
+                const oB = calculateWaterTariff(vol, simClass, activeTariff);
+                const oT = oB + calculateFranchiseTax(oB, activeTariff);
+                const nB = calculateWaterTariff(vol, simClass, formConfig);
+                const nT = nB + calculateFranchiseTax(nB, formConfig);
+                const d = Math.round((nT - oT) * 100) / 100;
+                return (
+                  <div
+                    key={`quick-row-${vol}`}
+                    className="p-2.5 bg-[#0E1626] border border-[#223147] rounded-xl"
+                  >
+                    <span className="text-[10px] text-slate-400 font-bold block">{vol} m³</span>
+                    <span className="text-xs font-mono font-black text-slate-100 block mt-0.5">
+                      ₱{nT.toFixed(2)}
+                    </span>
+                    <span
+                      className={`text-[10px] font-mono font-bold ${
+                        d > 0 ? 'text-amber-400' : d < 0 ? 'text-emerald-400' : 'text-slate-500'
+                      }`}
+                    >
+                      {d >= 0 ? `+₱${d.toFixed(2)}` : `-₱${Math.abs(d).toFixed(2)}`}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Primary CTA */}
+            <div className="pt-2 border-t border-[#223147] space-y-2.5">
+              {!hasRateChanges && (
+                <p className="text-[11px] text-amber-300 bg-amber-950/40 border border-amber-500/30 rounded-xl px-3 py-2 text-center">
+                  Select a preset or adjust a rate in Step 2 to enable saving.
+                </p>
+              )}
+
+              <button
+                type="button"
+                disabled={!hasRateChanges}
+                onClick={() => setShowConfirmModal(true)}
+                className="w-full py-3.5 px-6 bg-blue-600 hover:bg-blue-500 disabled:bg-slate-800 disabled:text-slate-500 disabled:cursor-not-allowed active:scale-[0.99] text-white font-black text-xs uppercase tracking-wider rounded-xl shadow-lg shadow-blue-600/20 transition flex items-center justify-center gap-2 cursor-pointer"
+                id="apply-tariff-adjustment-btn"
+              >
+                <ShieldCheck className="h-4 w-4" />
+                <span>Review &amp; Apply Tariff Adjustment</span>
+              </button>
             </div>
           </div>
-
-          <div className="space-y-3">
-            <label className="p-3 bg-slate-950 border border-slate-800 rounded-xl flex items-start space-x-2.5 cursor-pointer hover:border-slate-700 transition">
-              <input
-                type="checkbox"
-                checked={notifyAllConsumers}
-                onChange={(e) => setNotifyAllConsumers(e.target.checked)}
-                className="mt-0.5 h-4 w-4 rounded-sm text-emerald-600 accent-emerald-600"
-              />
-              <span className="text-xs text-slate-300 leading-snug">
-                Send automatic in-app price adjustment notice to affected consumers ({targetScope === 'both' ? 'All' : targetScope}).
-              </span>
-            </label>
-
-            <label className="p-3 bg-slate-950 border border-slate-800 rounded-xl flex items-start space-x-2.5 cursor-pointer hover:border-slate-700 transition">
-              <input
-                type="checkbox"
-                checked={postAnnouncement}
-                onChange={(e) => setPostAnnouncement(e.target.checked)}
-                className="mt-0.5 h-4 w-4 rounded-sm text-blue-600 accent-blue-600"
-              />
-              <span className="text-xs text-slate-300 leading-snug">
-                Publish official public advisory on consumer portal announcements bulletin.
-              </span>
-            </label>
-          </div>
-        </div>
-
-        {/* SINGLE UNIFIED SAVE BUTTON */}
-        <div className="pt-4 border-t border-slate-800 flex flex-col sm:flex-row items-center justify-between gap-4">
-          <div className="text-xs text-slate-400">
-            Applying to: <strong className="text-white uppercase">{targetScope}</strong> • Effective: <strong className="text-white">{formConfig.effectiveDate}</strong>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setShowConfirmModal(true)}
-            className="w-full sm:w-auto px-8 py-3.5 bg-blue-600 hover:bg-blue-500 active:scale-95 text-white font-black text-xs uppercase tracking-wider rounded-2xl shadow-lg shadow-blue-600/30 transition flex items-center justify-center space-x-2 cursor-pointer"
-            id="apply-tariff-adjustment-btn"
-          >
-            <ShieldCheck className="h-4 w-4" />
-            <span>Review &amp; Apply Tariff Adjustment</span>
-          </button>
         </div>
       </div>
 

@@ -278,16 +278,9 @@ const AdminLiveClock = React.memo(function AdminLiveClock({ lastSyncTime }: { la
   return (
     <div
       className="bg-slate-900 text-white border border-slate-700/90 font-bold px-3 sm:px-4 py-2 rounded-2xl flex items-center space-x-2.5 sm:space-x-3 shadow-md select-none"
-      title={`Live System Clock & Real-time Telemetry (Last server sync: ${lastSyncTime})`}
+      title={`System Date & Time (Last server sync: ${lastSyncTime})`}
       id="admin-live-datetime-indicator"
     >
-      <span className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/20 border border-emerald-400/60 text-emerald-300 shrink-0 shadow-[0_0_12px_rgba(16,185,129,0.25)]">
-        <span className="flex h-2.5 w-2.5 relative shrink-0">
-          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-90"></span>
-          <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-400 shadow-[0_0_6px_#34d399]"></span>
-        </span>
-        <span className="text-[11px] font-black uppercase tracking-wider text-emerald-300">LIVE</span>
-      </span>
 
       <div className="flex items-center gap-2 font-mono text-xs sm:text-sm font-bold tracking-tight text-white whitespace-nowrap">
         <span className="text-slate-200 hidden sm:inline-flex items-center gap-1.5 font-medium">
@@ -2063,10 +2056,6 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
       unsubscribeScanner();
     };
   }, []);
-
-  const handleManualRefresh = () => {
-    loadAllDataFromStore(true);
-  };
 
   // Manual Trigger: Scan Account Grace Periods Now
   const handleTriggerManualGracePeriodScan = () => {
@@ -5297,19 +5286,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
               );
             })()}
 
-            {/* Quick manual refresh data button */}
-            <button
-              onClick={handleManualRefresh}
-              disabled={isRefreshing}
-              className="px-3 sm:px-3.5 py-2 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 border border-slate-700 rounded-lg text-xs font-bold transition flex items-center space-x-1.5 shadow-xs cursor-pointer whitespace-nowrap shrink-0"
-              title={`Last synchronized at ${lastSyncTime}`}
-              id="admin-manual-refresh-btn"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 text-blue-400 ${isRefreshing ? 'animate-spin' : ''}`} />
-              <span className="hidden sm:inline">{isRefreshing ? 'Fetching...' : 'Refresh Data'}</span>
-            </button>
-
-            {/* Live Date & Time Real-time Indicator (Self-Contained Memoized Clock) */}
+            {/* Date & Time Indicator (Self-Contained Memoized Clock) */}
             <AdminLiveClock lastSyncTime={lastSyncTime} />
           </div>
         </header>
