@@ -23,6 +23,7 @@ import {
   isFirestoreTransportPaused,
   markFirestoreTransportPaused,
 } from '../firebase';
+import firebaseConfig from '../../firebase-applet-config.json';
 import {
   User,
   Consumer,
@@ -2404,12 +2405,16 @@ export function subscribeToConsumerIdentityInFirestore(
     user: User | null;
     consumer: Consumer | null;
     notifications: ConsumerNotification[];
-  }) => void
+  }) => void,
+  onReadingsUpdated?: (readings: MeterReading[]) => void
 ): () => void {
   if (isFirestoreReadQuotaExceeded() || isFirestoreTransportPaused()) return () => {};
 
   const cleanEmail = (params.email || '').trim().toLowerCase();
   const cleanUid = (params.userId || '').trim();
+  const cleanAcc = isRealIssuedAccountNumber(params.accountNumber)
+    ? params.accountNumber!.replace(/^#/, '').trim().toUpperCase()
+    : '';
   const unsubs: Unsubscribe[] = [];
   let resolveTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -2440,6 +2445,29 @@ export function subscribeToConsumerIdentityInFirestore(
   };
 
   try {
+    if (cleanAcc) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, COLLECTIONS.READINGS), where('accountNumber', '==', cleanAcc), limit(100)),
+          (snap) => {
+            if (!snap.empty) {
+              const accReadings: MeterReading[] = [];
+              snap.forEach((d) => {
+                const r = d.data() as MeterReading;
+                if (r && (r.id || d.id)) {
+                  accReadings.push({ ...r, id: r.id || d.id });
+                }
+              });
+              if (accReadings.length > 0 && onReadingsUpdated) {
+                onReadingsUpdated(accReadings);
+              }
+            }
+          },
+          safeSnapError
+        )
+      );
+    }
+
     if (cleanUid && !cleanUid.startsWith('email_')) {
       unsubs.push(
         onSnapshot(
@@ -2552,6 +2580,200 @@ export function subscribeToConsumerIdentityInFirestore(
       } catch {}
     });
   };
+}
+
+function decodeFirestoreRestValue(v: any): any {
+  if (!v || typeof v !== 'object') return undefined;
+  if ('stringValue' in v) return v.stringValue;
+  if ('integerValue' in v) return Number(v.integerValue);
+  if ('doubleValue' in v) return Number(v.doubleValue);
+  if ('booleanValue' in v) return v.booleanValue;
+  if ('nullValue' in v) return null;
+  if ('arrayValue' in v) return (v.arrayValue?.values || []).map(decodeFirestoreRestValue);
+  if ('mapValue' in v) {
+    const out: Record<string, any> = {};
+    const fields = v.mapValue?.fields || {};
+    for (const [k, val] of Object.entries(fields)) {
+      out[k] = decodeFirestoreRestValue(val);
+    }
+    return out;
+  }
+  return undefined;
+}
+
+function decodeFirestoreRestDocument(docObj: any): Record<string, any> | null {
+  if (!docObj?.fields) return null;
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(docObj.fields)) {
+    const val = decodeFirestoreRestValue(v);
+    if (val !== undefined) out[k] = val;
+  }
+  if (!out.id && typeof docObj.name === 'string') {
+    out.id = docObj.name.split('/').pop();
+  }
+  return out;
+}
+
+async function queryCollectionViaFirestoreRest(
+  collectionId: string,
+  fieldPath: string,
+  value: string,
+  maxDocs = 100
+): Promise<Record<string, any>[]> {
+  try {
+    const dbId = firebaseConfig.firestoreDatabaseId || '(default)';
+    const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${dbId}/documents:runQuery?key=${firebaseConfig.apiKey}`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath },
+              op: 'EQUAL',
+              value: { stringValue: value },
+            },
+          },
+          limit: maxDocs,
+        },
+      }),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return [];
+    const rows = await res.json();
+    if (!Array.isArray(rows)) return [];
+    const docs: Record<string, any>[] = [];
+    for (const row of rows) {
+      const decoded = decodeFirestoreRestDocument(row?.document);
+      if (decoded) docs.push(decoded);
+    }
+    return docs;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Fetches all readings belonging specifically to a single Consumer from Cloud Firestore,
+ * using the Firestore Web SDK first and falling back cleanly to Firestore REST `:runQuery`
+ * if WebChannel listeners are paused or throttled.
+ */
+export async function fetchConsumerReadingsFromFirestore(params: {
+  accountNumber?: string;
+  meterNumber?: string;
+}): Promise<MeterReading[]> {
+  const cleanAcc = isRealIssuedAccountNumber(params.accountNumber)
+    ? params.accountNumber!.replace(/^#/, '').trim().toUpperCase()
+    : '';
+  const cleanMeter =
+    params.meterNumber && !params.meterNumber.toUpperCase().startsWith('PENDING')
+      ? params.meterNumber.trim().toUpperCase()
+      : '';
+  if (!cleanAcc && !cleanMeter) return [];
+
+  const readingMap = new Map<string, MeterReading>();
+  const addReading = (raw: any, docId?: string) => {
+    if (!raw) return;
+    const id = String(raw.id || docId || '').trim();
+    if (!id) return;
+    const odo = computeOdometerConsumption(
+      raw.previousReading,
+      raw.currentReading ?? raw.presentReading,
+      raw.consumption
+    );
+    const normalized: MeterReading = {
+      ...raw,
+      id,
+      previousReading: odo.previousReading,
+      presentReading: odo.currentReading,
+      currentReading: odo.currentReading,
+      consumption: odo.consumption,
+    };
+    const prev = readingMap.get(id);
+    readingMap.set(id, prev ? mergeReadingRecordCanonical(prev, normalized) : normalized);
+  };
+
+  let sdkSuccess = false;
+  if (!isFirestoreReadQuotaExceeded() && !isFirestoreTransportPaused()) {
+    try {
+      await withReadTimeout(
+        (async () => {
+          if (cleanAcc) {
+            const snapAcc = await getDocs(
+              query(collection(db, COLLECTIONS.READINGS), where('accountNumber', '==', cleanAcc), limit(100))
+            );
+            snapAcc.forEach((d) => addReading(d.data(), d.id));
+          }
+          if (cleanMeter) {
+            const snapMeter = await getDocs(
+              query(collection(db, COLLECTIONS.READINGS), where('meterNumber', '==', cleanMeter), limit(100))
+            );
+            snapMeter.forEach((d) => addReading(d.data(), d.id));
+          }
+          sdkSuccess = true;
+        })(),
+        3500
+      );
+    } catch (error) {
+      handleTransportOrQuotaFailure(error, 'read');
+    }
+  }
+
+  // Always fall back to direct HTTPS Firestore REST :runQuery if WebChannel SDK is paused/timed out
+  if (!sdkSuccess) {
+    if (cleanAcc) {
+      const restAcc = await queryCollectionViaFirestoreRest(COLLECTIONS.READINGS, 'accountNumber', cleanAcc, 100);
+      restAcc.forEach((docObj) => addReading(docObj));
+    }
+    if (cleanMeter) {
+      const restMeter = await queryCollectionViaFirestoreRest(COLLECTIONS.READINGS, 'meterNumber', cleanMeter, 100);
+      restMeter.forEach((docObj) => addReading(docObj));
+    }
+  }
+
+  return Array.from(readingMap.values());
+}
+
+/**
+ * Fetches the active tariff configuration document (`settings/tariff_config`) from Cloud Firestore
+ * (with HTTPS REST fallback if WebChannel is paused) and updates local cache if newer.
+ */
+export async function fetchTariffConfigFromFirestore(): Promise<Record<string, any> | null> {
+  let cloudCfg: Record<string, any> | null = null;
+  if (!isFirestoreReadQuotaExceeded() && !isFirestoreTransportPaused()) {
+    try {
+      const snap = await withReadTimeout(getDoc(doc(db, COLLECTIONS.SETTINGS, 'tariff_config')), 3000);
+      if (snap.exists()) {
+        cloudCfg = snap.data() as Record<string, any>;
+      }
+    } catch (error) {
+      handleTransportOrQuotaFailure(error, 'read');
+    }
+  }
+
+  if (!cloudCfg) {
+    try {
+      const dbId = firebaseConfig.firestoreDatabaseId || '(default)';
+      const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${dbId}/documents/${COLLECTIONS.SETTINGS}/tariff_config?key=${firebaseConfig.apiKey}`;
+      const res = await fetch(url, { signal: AbortSignal.timeout(4000) });
+      if (res.ok) {
+        const docJson = await res.json();
+        cloudCfg = decodeFirestoreRestDocument(docJson);
+      }
+    } catch {}
+  }
+
+  if (
+    cloudCfg &&
+    cloudCfg.baselineSchema === 'twd_per_m3_v2' &&
+    cloudCfg.residential &&
+    cloudCfg.commercial
+  ) {
+    return cloudCfg;
+  }
+  return null;
 }
 
 /**

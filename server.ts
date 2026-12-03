@@ -8538,15 +8538,327 @@ app.post("/api/mobile-bridge/sync", async (_req, res) => {
   }
 });
 
+let isHydratingFromFirestore = false;
+let lastFirestoreHydrationAt = 0;
+
+function getServerFirebaseConfig(): { projectId: string; firestoreDatabaseId: string; apiKey: string } | null {
+  try {
+    const candidates = [
+      path.join(process.cwd(), "firebase-applet-config.json"),
+      path.join(__dirname, "firebase-applet-config.json"),
+    ];
+    for (const p of candidates) {
+      if (fs.existsSync(p)) {
+        const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
+        if (parsed?.projectId && parsed?.firestoreDatabaseId && parsed?.apiKey) {
+          return {
+            projectId: String(parsed.projectId),
+            firestoreDatabaseId: String(parsed.firestoreDatabaseId),
+            apiKey: String(parsed.apiKey),
+          };
+        }
+      }
+    }
+  } catch {
+    // Ignore missing/invalid config
+  }
+  return null;
+}
+
+function decodeFirestoreRestValServer(val: any): any {
+  if (!val || typeof val !== "object") return undefined;
+  if ("stringValue" in val) return val.stringValue;
+  if ("integerValue" in val) return Number(val.integerValue);
+  if ("doubleValue" in val) return Number(val.doubleValue);
+  if ("booleanValue" in val) return Boolean(val.booleanValue);
+  if ("nullValue" in val) return null;
+  if ("timestampValue" in val) return val.timestampValue;
+  if ("arrayValue" in val) {
+    const arr = Array.isArray(val.arrayValue?.values) ? val.arrayValue.values : [];
+    return arr.map((v: any) => decodeFirestoreRestValServer(v));
+  }
+  if ("mapValue" in val) {
+    const out: Record<string, any> = {};
+    const fields = val.mapValue?.fields || {};
+    for (const [k, v] of Object.entries(fields)) {
+      const dec = decodeFirestoreRestValServer(v);
+      if (dec !== undefined) out[k] = dec;
+    }
+    return out;
+  }
+  return undefined;
+}
+
+function decodeFirestoreRestDocServer(docObj: any): Record<string, any> | null {
+  if (!docObj || typeof docObj !== "object" || !docObj.fields) return null;
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(docObj.fields)) {
+    const dec = decodeFirestoreRestValServer(v);
+    if (dec !== undefined) out[k] = dec;
+  }
+  if (!out.id && typeof docObj.name === "string") {
+    const segs = docObj.name.split("/");
+    const last = segs[segs.length - 1];
+    if (last) out.id = last;
+  }
+  return out;
+}
+
+async function queryFirestoreCollectionViaRestServer(collectionId: string, maxLimit = 1000): Promise<Record<string, any>[]> {
+  const cfg = getServerFirebaseConfig();
+  if (!cfg) return [];
+  const endpoint = `https://firestore.googleapis.com/v1/projects/${cfg.projectId}/databases/${cfg.firestoreDatabaseId}/documents:runQuery?key=${encodeURIComponent(cfg.apiKey)}`;
+  const resp = await fetch(endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      structuredQuery: {
+        from: [{ collectionId }],
+        limit: maxLimit,
+      },
+    }),
+    signal: AbortSignal.timeout(12000),
+  });
+  if (!resp.ok) return [];
+  const rows: any[] = await resp.json();
+  if (!Array.isArray(rows)) return [];
+  const docs: Record<string, any>[] = [];
+  for (const row of rows) {
+    const decoded = decodeFirestoreRestDocServer(row?.document);
+    if (decoded) docs.push(decoded);
+  }
+  return docs;
+}
+
+async function hydrateServerStateFromFirestore(): Promise<void> {
+  if (isHydratingFromFirestore) return;
+  const cfg = getServerFirebaseConfig();
+  if (!cfg) return;
+
+  isHydratingFromFirestore = true;
+  lastFirestoreHydrationAt = Date.now();
+  let billingsChanged = false;
+  let portalChanged = false;
+
+  try {
+    // 1. Hydrate active tariff schedule (settings/tariff_config)
+    try {
+      const tariffEndpoint = `https://firestore.googleapis.com/v1/projects/${cfg.projectId}/databases/${cfg.firestoreDatabaseId}/documents/settings/tariff_config?key=${encodeURIComponent(cfg.apiKey)}`;
+      const tResp = await fetch(tariffEndpoint, {
+        method: "GET",
+        signal: AbortSignal.timeout(8000),
+      });
+      if (tResp.ok) {
+        const tDoc = decodeFirestoreRestDocServer(await tResp.json());
+        if (
+          tDoc &&
+          (tDoc.baselineSchema === "twd_per_m3_v2" || typeof tDoc.residentialBaseRate === "number" || typeof tDoc.version === "number")
+        ) {
+          const remoteVer = Number(tDoc.version || 0);
+          const localVer = Number(inMemoryTariffConfig?.version || 0);
+          const remoteTs = tDoc.updatedAt ? new Date(tDoc.updatedAt).getTime() : 0;
+          const localTs = inMemoryTariffConfig?.updatedAt ? new Date(inMemoryTariffConfig.updatedAt).getTime() : 0;
+          if (!inMemoryTariffConfig || remoteVer > localVer || (remoteVer === localVer && remoteTs > localTs)) {
+            inMemoryTariffConfig = {
+              ...tDoc,
+              baselineSchema: tDoc.baselineSchema || "twd_per_m3_v2",
+            };
+            portalChanged = true;
+          }
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+
+    // 2. Hydrate canonical readings & billing records from Cloud Firestore
+    try {
+      const fsReadings = await queryFirestoreCollectionViaRestServer("readings", 1000);
+      for (const fsDoc of fsReadings) {
+        const id = String(fsDoc?.id || "").trim();
+        if (!id) continue;
+        const normalizedFsDoc = { ...fsDoc, id };
+        const existing = reconciledBillingRecords.get(id);
+        if (!existing) {
+          reconciledBillingRecords.set(id, mergeBillingRecordServer(null, normalizedFsDoc));
+          billingsChanged = true;
+        } else {
+          // Preserve existing server-reconciled amounts while accepting any higher/newer paid status from Firestore
+          const merged = mergeBillingRecordServer(normalizedFsDoc, existing);
+          if (JSON.stringify(existing) !== JSON.stringify(merged)) {
+            reconciledBillingRecords.set(id, merged);
+            billingsChanged = true;
+          }
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+
+    // 3. Hydrate consumer profiles & statuses from Cloud Firestore
+    try {
+      const fsConsumers = await queryFirestoreCollectionViaRestServer("consumers", 1000);
+      for (const fc of fsConsumers) {
+        if (!fc || (!fc.accountNumber && !fc.email && !fc.name && !fc.linkedUserId)) continue;
+        const fcAcc = String(fc.accountNumber || "").replace(/^#/, "").trim().toUpperCase();
+        const fcEmail = String(fc.email || "").trim().toLowerCase();
+        const fcUid = String(fc.linkedUserId || "").trim();
+
+        const idx = syncedConsumers.findIndex((sc) => {
+          const scAcc = String(sc.accountNumber || "").replace(/^#/, "").trim().toUpperCase();
+          const scEmail = String(sc.email || "").trim().toLowerCase();
+          if (isIssuedAccountNumberServer(fcAcc) && isIssuedAccountNumberServer(scAcc) && fcAcc === scAcc) return true;
+          if (fcEmail && scEmail && fcEmail === scEmail && (!isIssuedAccountNumberServer(fcAcc) || !isIssuedAccountNumberServer(scAcc) || fcAcc === scAcc)) return true;
+          if (fcUid && sc.linkedUserId && fcUid === sc.linkedUserId) return true;
+          return false;
+        });
+
+        const incomingValid = isValidatedConsumerForReader(fc as MobileConsumerSync);
+        if (idx === -1) {
+          const mapped: MobileConsumerSync = {
+            id: fc.id ? String(fc.id) : undefined,
+            accountNumber: fc.accountNumber ? String(fc.accountNumber) : "",
+            name: String(fc.name || "Consumer"),
+            address: String(fc.address || `${fc.sitioZone || "Zone 1"}, ${fc.barangay || "Poblacion"}`),
+            barangay: String(fc.barangay || "Poblacion"),
+            barangayId: fc.barangayId ? String(fc.barangayId) : "BRG-01",
+            sitioZone: String(fc.sitioZone || "Zone 1"),
+            meterNumber: String(fc.meterNumber || fc.meterSerial || ""),
+            previousReading: normalizeOdometerServer(fc.previousReading ?? 0),
+            lastReadingDate: String(fc.lastReadingDate || new Date().toISOString().split("T")[0]),
+            consumerType: fc.consumerType === "Commercial" ? "Commercial" : "Residential",
+            status: (fc.status as MobileConsumerSync["status"]) || (incomingValid ? "active" : "pending_approval"),
+            contactNumber: fc.contactNumber ? String(fc.contactNumber) : "",
+            email: fc.email ? String(fc.email) : "",
+            rfidTag: fc.rfidTag ? String(fc.rfidTag) : "",
+            registrationDate: fc.registrationDate ? String(fc.registrationDate) : undefined,
+            linkedUserId: fcUid || undefined,
+            applicationNumber: fc.applicationNumber ? String(fc.applicationNumber) : undefined,
+            installationRequestId: fc.installationRequestId ? String(fc.installationRequestId) : undefined,
+            installationStatus: fc.installationStatus ? String(fc.installationStatus) : undefined,
+            accountValidationStatus: fc.accountValidationStatus ? String(fc.accountValidationStatus) : undefined,
+            isRegistered: fc.isRegistered ?? true,
+            outstandingBalance: typeof fc.outstandingBalance === "number" ? fc.outstandingBalance : undefined,
+            statusUpdatedAt: fc.statusUpdatedAt ? String(fc.statusUpdatedAt) : undefined,
+            disconnectionNoticeDate: fc.disconnectionNoticeDate ? String(fc.disconnectionNoticeDate) : undefined,
+            disconnectionCutoffDate: fc.disconnectionCutoffDate ? String(fc.disconnectionCutoffDate) : undefined,
+            blockReason: fc.blockReason ? String(fc.blockReason) : undefined,
+            extensionStatus: fc.extensionStatus ? String(fc.extensionStatus) : undefined,
+            extensionGrantedUntil: fc.extensionGrantedUntil ? String(fc.extensionGrantedUntil) : undefined,
+            extensionReason: fc.extensionReason ? String(fc.extensionReason) : undefined,
+            extensionDays: typeof fc.extensionDays === "number" ? fc.extensionDays : undefined,
+            gracePeriodOverdueDays: typeof fc.gracePeriodOverdueDays === "number" ? fc.gracePeriodOverdueDays : undefined,
+            unpaidCyclesCount: typeof fc.unpaidCyclesCount === "number" ? fc.unpaidCyclesCount : undefined,
+          };
+          syncedConsumers.push(mapped);
+          if (incomingValid) {
+            syncConsumerToServerPortalUser(mapped);
+          }
+          portalChanged = true;
+        } else {
+          const existing = syncedConsumers[idx];
+          const existingValid = isValidatedConsumerForReader(existing);
+          const next: MobileConsumerSync = { ...existing };
+          let updatedThis = false;
+
+          if (incomingValid && !existingValid) {
+            next.accountNumber = String(fc.accountNumber || existing.accountNumber);
+            next.meterNumber = String(fc.meterNumber || fc.meterSerial || existing.meterNumber || "");
+            next.status = (fc.status as MobileConsumerSync["status"]) || "active";
+            next.accountValidationStatus = String(fc.accountValidationStatus || "validated");
+            updatedThis = true;
+          }
+
+          const fsPrev = normalizeOdometerServer(fc.previousReading ?? 0);
+          if (fsPrev > normalizeOdometerServer(existing.previousReading)) {
+            next.previousReading = fsPrev;
+            updatedThis = true;
+          }
+
+          if (!next.email && fcEmail) {
+            next.email = fcEmail;
+            updatedThis = true;
+          }
+          if (!next.contactNumber && fc.contactNumber) {
+            next.contactNumber = String(fc.contactNumber);
+            updatedThis = true;
+          }
+          if (!next.meterNumber && (fc.meterNumber || fc.meterSerial)) {
+            next.meterNumber = String(fc.meterNumber || fc.meterSerial);
+            updatedThis = true;
+          }
+          if (!next.linkedUserId && fcUid) {
+            next.linkedUserId = fcUid;
+            updatedThis = true;
+          }
+
+          const fsUpdatedMs = fc.statusUpdatedAt ? new Date(fc.statusUpdatedAt).getTime() : 0;
+          const localUpdatedMs = existing.statusUpdatedAt ? new Date(existing.statusUpdatedAt).getTime() : 0;
+          const shouldTakeFsStatus =
+            Boolean(fc.status) &&
+            (fsUpdatedMs > localUpdatedMs ||
+              (fc.status === "Disconnection Notice" && existing.status === "active" && localUpdatedMs === 0));
+
+          if (shouldTakeFsStatus && fc.status !== existing.status) {
+            next.status = fc.status as MobileConsumerSync["status"];
+            if (fc.statusUpdatedAt) next.statusUpdatedAt = String(fc.statusUpdatedAt);
+            if (fc.disconnectionNoticeDate) next.disconnectionNoticeDate = String(fc.disconnectionNoticeDate);
+            if (fc.disconnectionCutoffDate) next.disconnectionCutoffDate = String(fc.disconnectionCutoffDate);
+            if (fc.blockReason) next.blockReason = String(fc.blockReason);
+            if (typeof fc.gracePeriodOverdueDays === "number") next.gracePeriodOverdueDays = fc.gracePeriodOverdueDays;
+            if (typeof fc.unpaidCyclesCount === "number") next.unpaidCyclesCount = fc.unpaidCyclesCount;
+            if (fc.extensionStatus) next.extensionStatus = String(fc.extensionStatus);
+            if (fc.extensionGrantedUntil) next.extensionGrantedUntil = String(fc.extensionGrantedUntil);
+            if (fc.extensionReason) next.extensionReason = String(fc.extensionReason);
+            if (typeof fc.extensionDays === "number") next.extensionDays = fc.extensionDays;
+            updatedThis = true;
+          }
+
+          if (updatedThis) {
+            syncedConsumers[idx] = next;
+            if (isValidatedConsumerForReader(next)) {
+              syncConsumerToServerPortalUser(next);
+            }
+            portalChanged = true;
+          }
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+
+    // 4. Reconcile consumer balances & 2-month grace period notices with hydrated readings
+    syncedConsumers.forEach((consumer) => {
+      if (reconcileConsumerDisconnectionStateServer(consumer).changed) {
+        portalChanged = true;
+      }
+    });
+
+    if (billingsChanged) {
+      saveBillingsSyncStore();
+    }
+    if (portalChanged) {
+      mobileBridgeState.syncedConsumersCount = syncedConsumers.filter(isValidatedConsumerForReader).length;
+      savePortalSyncStore();
+    }
+  } finally {
+    isHydratingFromFirestore = false;
+  }
+}
+
 // Boot live outbound System Site + Mobile Field Terminal WebSockets & periodic 45s reconciliation AFTER HTTP port is bound
 function startBackgroundPeerBridges() {
   setTimeout(() => {
+    hydrateServerStateFromFirestore().catch(() => {});
     connectMobileTerminalWebSocket();
     connectSystemSiteWebSocket();
     runFullMobileBridgeSync(true).catch(() => {});
-  }, 2000);
+  }, 1500);
 
   setInterval(() => {
+    if (Date.now() - lastFirestoreHydrationAt >= 180_000) {
+      hydrateServerStateFromFirestore().catch(() => {});
+    }
     if (!mobileBridgeState.wsConnected) {
       connectMobileTerminalWebSocket();
     }

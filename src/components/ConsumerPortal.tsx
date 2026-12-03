@@ -127,6 +127,8 @@ import {
   resolveConsumerAccountInFirestore,
   ensureRealtimeFirestoreListeners,
   subscribeToConsumerIdentityInFirestore,
+  fetchConsumerReadingsFromFirestore,
+  fetchTariffConfigFromFirestore,
   pushIssuedConsumerToFirestore,
   isRealIssuedAccountNumber,
   syncDocToFirestore,
@@ -504,6 +506,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
   const seenLiveNotifKeysRef = useRef<Set<string>>(new Set());
   const hasHydratedReadingsOnceRef = useRef<boolean>(false);
   const hasCompletedFirstRemoteBillSyncRef = useRef<boolean>(false);
+  const hasCompletedFirestoreReadingsSyncRef = useRef<boolean>(false);
   const wasAccountPendingRef = useRef<boolean | null>(null);
   const lastAnnouncedAccountRef = useRef<string>('');
   const confirmedIssuedAccRef = useRef<string>('');
@@ -874,57 +877,76 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
       lastBillingsSyncRef.current = nowMs;
       const validAccUpper = validAcc.replace(/^#/, '').trim().toUpperCase();
       const recMeterUpper = (activeRec?.meterNumber || '').trim().toUpperCase();
+
+      const mergeRemoteBillsSnapshot = (incomingBills: MeterReading[]) => {
+        if (!Array.isArray(incomingBills) || incomingBills.length === 0) return;
+        if (!hasCompletedFirstRemoteBillSyncRef.current) {
+          const viewerKey = getViewerBannerStorageKey();
+          const seededBillIds: string[] = [];
+          const seededPayKeys: string[] = [];
+          incomingBills.forEach((br: MeterReading) => {
+            if (!br?.id) return;
+            if (isOfficialBillIssued(br)) {
+              announcedIssuedBillIdsRef.current.add(br.id);
+              seededBillIds.push(br.id);
+            }
+            const st = getCanonicalBillSettlement(br, activeRec?.consumerType);
+            if (st.isPaid || st.isPartial) {
+              const pk = buildPaymentBannerKey(br.id, st.paidAmount || st.grossTotal, br.orNumber || br.paymentReference);
+              seenPaymentKeysRef.current.add(pk);
+              seededPayKeys.push(pk);
+            }
+          });
+          if (seededBillIds.length > 0 || seededPayKeys.length > 0) {
+            updateConsumerBannerState(viewerKey, (prev) => ({
+              ...prev,
+              seenBills: [...prev.seenBills, ...seededBillIds],
+              seenPayments: [...prev.seenPayments, ...seededPayKeys],
+            }));
+          }
+        }
+        const mergedReadings = mockDb.mergeExternalReadings(incomingBills);
+        const customerVerified = mergedReadings
+          .filter(r => {
+            const rAccUpper = (r.accountNumber || '').replace(/^#/, '').trim().toUpperCase();
+            const rMeterUpper = (r.meterNumber || '').trim().toUpperCase();
+            return (
+              ((validAccUpper && rAccUpper === validAccUpper) ||
+                (recMeterUpper && !recMeterUpper.startsWith('PENDING') && rMeterUpper === recMeterUpper)) &&
+              r.status === 'verified'
+            );
+          })
+          .sort(compareReadingsCanonical);
+        if (JSON.stringify(readingsRef.current) !== JSON.stringify(customerVerified)) {
+          loadConsumerInfo(true);
+        }
+      };
+
       apiClient
         .getBillings({ accountNumber: validAccUpper }, { skipLogging: true })
         .then(bRes => {
+          hasCompletedFirstRemoteBillSyncRef.current = true;
           if (bRes?.success && Array.isArray(bRes.readings) && bRes.readings.length > 0) {
-            // Seed initial remote historical bills before running diff so existing server bills never fire new-bill/payment banners on load
-            if (!hasCompletedFirstRemoteBillSyncRef.current) {
-              hasCompletedFirstRemoteBillSyncRef.current = true;
-              const viewerKey = getViewerBannerStorageKey();
-              const seededBillIds: string[] = [];
-              const seededPayKeys: string[] = [];
-              bRes.readings.forEach((br: MeterReading) => {
-                if (!br?.id) return;
-                if (isOfficialBillIssued(br)) {
-                  announcedIssuedBillIdsRef.current.add(br.id);
-                  seededBillIds.push(br.id);
-                }
-                const st = getCanonicalBillSettlement(br, activeRec?.consumerType);
-                if (st.isPaid || st.isPartial) {
-                  const pk = buildPaymentBannerKey(br.id, st.paidAmount || st.grossTotal, br.orNumber || br.paymentReference);
-                  seenPaymentKeysRef.current.add(pk);
-                  seededPayKeys.push(pk);
-                }
-              });
-              if (seededBillIds.length > 0 || seededPayKeys.length > 0) {
-                updateConsumerBannerState(viewerKey, (prev) => ({
-                  ...prev,
-                  seenBills: [...prev.seenBills, ...seededBillIds],
-                  seenPayments: [...prev.seenPayments, ...seededPayKeys],
-                }));
-              }
-            }
-            const mergedReadings = mockDb.mergeExternalReadings(bRes.readings);
-            const customerVerified = mergedReadings
-              .filter(r => {
-                const rAccUpper = (r.accountNumber || '').replace(/^#/, '').trim().toUpperCase();
-                const rMeterUpper = (r.meterNumber || '').trim().toUpperCase();
-                return (
-                  ((validAccUpper && rAccUpper === validAccUpper) ||
-                    (recMeterUpper && !recMeterUpper.startsWith('PENDING') && rMeterUpper === recMeterUpper)) &&
-                  r.status === 'verified'
-                );
-              })
-              .sort(compareReadingsCanonical);
-            if (JSON.stringify(readingsRef.current) !== JSON.stringify(customerVerified)) {
-              loadConsumerInfo(true);
-            }
-          } else {
-            hasCompletedFirstRemoteBillSyncRef.current = true;
+            mergeRemoteBillsSnapshot(bRes.readings);
           }
         })
-        .catch(() => {});
+        .catch(() => {
+          hasCompletedFirstRemoteBillSyncRef.current = true;
+        });
+
+      fetchConsumerReadingsFromFirestore({
+        accountNumber: validAccUpper,
+        meterNumber: recMeterUpper,
+      })
+        .then(fsReadings => {
+          hasCompletedFirestoreReadingsSyncRef.current = true;
+          if (Array.isArray(fsReadings) && fsReadings.length > 0) {
+            mergeRemoteBillsSnapshot(fsReadings);
+          }
+        })
+        .catch(() => {
+          hasCompletedFirestoreReadingsSyncRef.current = true;
+        });
     }
 
     const localInstallations = filterInstallationRequestsForConsumer(
@@ -1872,10 +1894,17 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
         const isCurrentlyNotice = record.status === 'Disconnection Notice' || (record.status as string) === 'disconnection_notice';
         const isConfirmedZeroOrSettled =
           canonicalDelinquency.outstandingBalance <= 0.5 &&
-          (hasCompletedFirstRemoteBillSyncRef.current || issuedBills.length > 0 || Number(record.outstandingBalance || 0) <= 0.5);
+          (hasCompletedFirstRemoteBillSyncRef.current || hasCompletedFirestoreReadingsSyncRef.current || issuedBills.length > 0 || Number(record.outstandingBalance || 0) <= 0.5);
+        const hasCompletedAllBillSyncs =
+          hasCompletedFirstRemoteBillSyncRef.current && hasCompletedFirestoreReadingsSyncRef.current;
         const shouldAutoRestoreNotice =
           isCurrentlyNotice &&
-          (hasPartialGoodwill || isConfirmedZeroOrSettled || (issuedBills.length > 0 && !has2MonthsOverdue));
+          (hasPartialGoodwill ||
+            isConfirmedZeroOrSettled ||
+            (hasCompletedAllBillSyncs &&
+              issuedBills.length > 0 &&
+              !has2MonthsOverdue &&
+              canonicalDelinquency.overdueBills.length === 0));
 
         if (shouldAutoRestoreNotice) {
           const restoredIso = new Date().toISOString();
@@ -1995,6 +2024,22 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
             }
           })
           .catch(() => {});
+
+        fetchTariffConfigFromFirestore()
+          .then(fsTariff => {
+            if (fsTariff && isOfficialBaselineSchemaConfig(fsTariff as any)) {
+              const cur = getActiveTariffConfig();
+              const fsVer = Number(fsTariff.version || 0);
+              const curVer = Number(cur?.version || 0);
+              const fsTs = new Date(fsTariff.updatedAt || 0).getTime();
+              const curTs = new Date(cur?.updatedAt || 0).getTime();
+              if (fsVer > curVer || (fsVer === curVer && fsTs > curTs)) {
+                saveActiveTariffConfig(fsTariff as WaterTariffConfig);
+                setActiveTariff(fsTariff as WaterTariffConfig);
+              }
+            }
+          })
+          .catch(() => {});
       }
 
       setLastSyncTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
@@ -2030,6 +2075,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
     seenLiveNotifKeysRef.current = new Set(persisted.seenLiveNotifs);
     hasHydratedReadingsOnceRef.current = false;
     hasCompletedFirstRemoteBillSyncRef.current = false;
+    hasCompletedFirestoreReadingsSyncRef.current = false;
     confirmedIssuedAccRef.current = '';
     reconciledIssuedAccRef.current = '';
     lastAccountResolveRef.current = 0;
@@ -2113,12 +2159,12 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
     ensureRealtimeFirestoreListeners();
     loadConsumerInfo();
 
-    // 0. Live Cloud Firestore Push Subscription for instant cross-device ID confirmation (works on Vercel & mobile)
+    // 0. Live Cloud Firestore Push Subscription for instant cross-device ID confirmation & bill updates
     const cleanupFirestoreIdentity = subscribeToConsumerIdentityInFirestore(
       {
         userId: currentUser.id,
         email: currentUser.email,
-        accountNumber: currentUser.linkedAccountNumber,
+        accountNumber: matchedOnMount?.accountNumber || currentUser.linkedAccountNumber,
         name: currentUser.name,
       },
       (resolved) => {
@@ -2141,6 +2187,13 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
             applyAutomaticIdConfirmation(resolved.consumer, issuanceNotif, false, false);
             loadConsumerInfo(true);
           }
+        }
+      },
+      (fsAccReadings) => {
+        hasCompletedFirestoreReadingsSyncRef.current = true;
+        if (Array.isArray(fsAccReadings) && fsAccReadings.length > 0) {
+          mockDb.mergeExternalReadings(fsAccReadings);
+          loadConsumerInfo(true);
         }
       }
     );

@@ -109,7 +109,7 @@ export async function validateFirestoreConnection(): Promise<boolean> {
         const err = new Error('Firestore connection probe timed out');
         (err as { code?: string }).code = 'unavailable';
         reject(err);
-      }, 2500);
+      }, 6500);
       getDocFromServer(doc(db, 'test', 'connection')).then(
         () => {
           clearTimeout(timer);
