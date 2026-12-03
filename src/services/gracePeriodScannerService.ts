@@ -385,14 +385,18 @@ export function scanAndUpdateAccounts(options?: { forceAllConsumers?: boolean })
       // Account is within grace period
       if (prevStatus === 'Disconnection Notice' || (prevStatus as string) === 'disconnection_notice') {
         const normAcc = String(consumer.accountNumber || '').replace(/^#/, '').trim().toUpperCase();
-        const hasLocalIssuedBills = readings.some(r => {
+        const accountIssuedBills = readings.filter(r => {
           if (!r || !isOfficialBillIssued(r)) return false;
           const rAcc = String(r.accountNumber || '').replace(/^#/, '').trim().toUpperCase();
           return rAcc === normAcc;
         });
-        const hasKnownZeroBalance = Number(consumer.outstandingBalance || 0) <= 0.5;
-        if (!hasKnownZeroBalance && !hasLocalIssuedBills) {
-          // Positive balance recorded on account but local bills haven't hydrated yet — keep current status until bills arrive
+        const expectedUnpaidCycles = Number(consumer.unpaidCyclesCount || 0);
+        const missingFullBillLedger =
+          accountIssuedBills.length === 0 ||
+          (expectedUnpaidCycles >= 2 && accountIssuedBills.length < expectedUnpaidCycles);
+        const hasKnownZeroBalance = Number(consumer.outstandingBalance || 0) <= 0.5 && expectedUnpaidCycles === 0 && !consumer.disconnectionNoticeDate;
+        if (missingFullBillLedger && !hasKnownZeroBalance) {
+          // Retain Disconnection Notice until full billing ledger is hydrated
           items.push({
             accountNumber: consumer.accountNumber,
             name: consumer.name,
@@ -400,10 +404,10 @@ export function scanAndUpdateAccounts(options?: { forceAllConsumers?: boolean })
             previousStatus: prevStatus,
             newStatus: prevStatus,
             maxDaysOverdue: evalResult.maxDaysOverdue,
-            unpaidCycles: evalResult.unpaidCycles,
+            unpaidCycles: evalResult.unpaidCycles || expectedUnpaidCycles,
             totalOverdueAmount: Number(consumer.outstandingBalance || 0),
             actionTaken: 'retained_disconnection',
-            reason: 'Awaiting local bill sync for positive balance'
+            reason: 'Awaiting full bill ledger sync before re-evaluating notice'
           });
           return consumer;
         }
@@ -533,7 +537,7 @@ export function startGracePeriodScanner(intervalMs = 60000): void {
     } catch (err) {
       console.error('[GracePeriodScanner] Initial scan error:', err);
     }
-  }, 1500);
+  }, 5000);
 
   // Set periodic background interval
   scannerIntervalId = setInterval(() => {

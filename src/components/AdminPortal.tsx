@@ -129,9 +129,12 @@ import {
   syncDocToFirestore,
   pushIssuedConsumerToFirestore,
   ensureRealtimeFirestoreListeners,
+  fetchTariffConfigFromFirestore,
+  fetchAdminCollectionsFallbackFromFirestore,
   isRealIssuedAccountNumber,
   COLLECTIONS
 } from '../services/firebaseDb';
+import { isFirestoreTransportPaused } from '../firebase';
 import { initRealtimeSocket, sendRealtimeMessage } from '../services/realtimeSocket';
 import { apiClient, safeBackendFetch } from '../services/apiClient';
 import {
@@ -920,6 +923,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
   // Initial Load & State Sync (Local Store + Backend API Live Sync)
   const lastAdminRemoteSyncRef = useRef<number>(0);
   const lastAdminReportsSyncRef = useRef<number>(0);
+  const lastAdminFirestoreFallbackRef = useRef<number>(0);
   const lastPushedBillingsSigRef = useRef<string>('');
   const seenAdminToastKeysRef = useRef<Map<string, number>>(new Map());
 
@@ -1315,7 +1319,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
             }
           });
 
-          // Heal any stale Disconnection Notice accounts in Admin Portal when balance is ₱0.00 / bills settled
+          // Heal any stale Disconnection Notice accounts in Admin Portal ONLY when full billing ledger confirms ₱0.00 / settled
           const localReadingsSnapshot = mockDb.getReadings();
           currentLocal.forEach((c, idx) => {
             if (
@@ -1323,9 +1327,17 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
               isRealIssuedAccountNumber(c.accountNumber) &&
               (c.status === 'Disconnection Notice' || (c.status as string) === 'disconnection_notice')
             ) {
+              const cAccUpper = c.accountNumber.replace(/^#/, '').trim().toUpperCase();
+              const accountIssuedBills = localReadingsSnapshot.filter(
+                r => r && isOfficialBillIssued(r) && String(r.accountNumber || '').replace(/^#/, '').trim().toUpperCase() === cAccUpper
+              );
+              const expectedCycles = Number(c.unpaidCyclesCount || 0);
+              const ledgerIncomplete =
+                accountIssuedBills.length === 0 ||
+                (expectedCycles >= 2 && accountIssuedBills.length < expectedCycles);
               const evalRes = evaluateAccountGracePeriod(c, localReadingsSnapshot);
-              const knownZero = Number(c.outstandingBalance || 0) <= 0.5 && evalRes.totalOverdueAmount <= 0.5;
-              if (!evalRes.isExceeded && knownZero) {
+              const knownZero = Number(c.outstandingBalance || 0) <= 0.5 && evalRes.totalOverdueAmount <= 0.5 && expectedCycles === 0 && !c.disconnectionNoticeDate;
+              if (!evalRes.isExceeded && (!ledgerIncomplete || knownZero) && evalRes.totalOverdueAmount <= 0.5) {
                 currentLocal[idx] = {
                   ...c,
                   status: 'active',
@@ -1410,6 +1422,99 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
         }
       })
       .catch(() => {});
+
+    fetchTariffConfigFromFirestore()
+      .then(cloudCfg => {
+        if (
+          cloudCfg &&
+          isOfficialBaselineSchemaConfig(cloudCfg) &&
+          (Number(cloudCfg.version || 0) > Number(getActiveTariffConfig().version || 0) ||
+            (Number(cloudCfg.version || 0) === Number(getActiveTariffConfig().version || 0) &&
+              new Date(cloudCfg.updatedAt || 0).getTime() > new Date(getActiveTariffConfig().updatedAt || 0).getTime()))
+        ) {
+          const typedCfg = cloudCfg as unknown as WaterTariffConfig;
+          saveActiveTariffConfig(typedCfg);
+          setActiveTariff(typedCfg);
+        }
+      })
+      .catch(() => {});
+
+    if (
+      lastAdminFirestoreFallbackRef.current === 0 ||
+      withDelay ||
+      (isFirestoreTransportPaused() && nowMs - lastAdminFirestoreFallbackRef.current >= 60_000)
+    ) {
+      lastAdminFirestoreFallbackRef.current = nowMs;
+      fetchAdminCollectionsFallbackFromFirestore()
+        .then(fsData => {
+          if (fsData.readings.length > 0) {
+            const mergedR = mockDb.mergeExternalReadings(fsData.readings);
+            applyIfChanged(setReadings, [...mergedR]);
+          }
+          if (fsData.announcements.length > 0) {
+            const mergedA = mockDb.mergeExternalAnnouncements(fsData.announcements);
+            applyIfChanged(setAnnouncements, mergedA);
+          }
+          if (fsData.installations.length > 0) {
+            const mergedI = mockDb.mergeExternalInstallations(fsData.installations);
+            applyIfChanged(setInstallationRequests, mergedI);
+          }
+          if (fsData.reports.length > 0) {
+            const mergedRp = mockDb.mergeExternalReports(fsData.reports);
+            applyIfChanged(setReports, mergedRp);
+          }
+          if (fsData.consumers.length > 0) {
+            const curC = mockDb.getConsumers();
+            let changedC = false;
+            fsData.consumers.forEach(fc => {
+              const fcAcc = String(fc.accountNumber || '').replace(/^#/, '').trim().toUpperCase();
+              if (!isRealIssuedAccountNumber(fcAcc)) return;
+              const existsC = curC.some(lc => String(lc.accountNumber || '').replace(/^#/, '').trim().toUpperCase() === fcAcc);
+              if (!existsC) {
+                curC.push(fc);
+                changedC = true;
+              }
+            });
+            if (changedC) {
+              mockDb.saveConsumers(curC);
+              applyIfChanged(setConsumers, mockDb.getConsumers());
+            }
+          }
+          if (fsData.readers.length > 0) {
+            const curRd = mockDb.getReaders();
+            let changedRd = false;
+            fsData.readers.forEach(fr => {
+              if (!fr.id && !fr.username) return;
+              const existsRd = curRd.some(lr => (fr.id && lr.id === fr.id) || (fr.username && lr.username === fr.username));
+              if (!existsRd) {
+                curRd.push(fr);
+                changedRd = true;
+              }
+            });
+            if (changedRd) {
+              mockDb.saveReaders(curRd);
+              applyIfChanged(setReaders, mockDb.getReaders());
+            }
+          }
+          if (fsData.meters.length > 0) {
+            const curM = mockDb.getMeters();
+            let changedM = false;
+            fsData.meters.forEach(fm => {
+              if (!fm.meterNumber) return;
+              const existsM = curM.some(lm => lm.meterNumber?.toUpperCase() === fm.meterNumber.toUpperCase());
+              if (!existsM) {
+                curM.push(fm);
+                changedM = true;
+              }
+            });
+            if (changedM) {
+              mockDb.saveMeters(curM);
+              applyIfChanged(setMeters, mockDb.getMeters());
+            }
+          }
+        })
+        .catch(() => {});
+    }
 
     apiClient.getInstallations()
       .then(res => {

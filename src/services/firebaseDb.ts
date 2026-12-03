@@ -555,7 +555,7 @@ function withWriteTimeout<T>(promise: Promise<T>, timeoutMs = 3500): Promise<T> 
   });
 }
 
-function withReadTimeout<T>(promise: Promise<T>, timeoutMs = 2500): Promise<T> {
+function withReadTimeout<T>(promise: Promise<T>, timeoutMs = 5500): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
       const timeoutErr: any = new Error('Firestore read timed out or blocked by client');
@@ -1386,7 +1386,7 @@ export function startRealtimeFirestoreListeners() {
             };
             const existingLocal = mergedMap.get(cr.id);
             if (!existingLocal) {
-              mergedMap.set(cr.id, normalizedCr);
+              mergedMap.set(cr.id, mergeReadingRecordCanonical(undefined, normalizedCr));
             } else {
               mergedMap.set(cr.id, mergeReadingRecordCanonical(existingLocal, normalizedCr));
             }
@@ -1822,13 +1822,36 @@ export function stopRealtimeFirestoreListeners() {
  * so password AND issued linkedAccountNumber are both preserved.
  */
 export async function directFindUserInFirestore(emailOrId: string): Promise<User | null> {
-  if (isFirestoreReadQuotaExceeded() || isFirestoreTransportPaused()) return null;
   const rawInput = emailOrId.trim();
   const cleanSearch = rawInput.toLowerCase();
   if (!cleanSearch) return null;
 
+  const restFindUser = async (): Promise<User | null> => {
+    const candidates: User[] = [];
+    if (cleanSearch.includes('@')) {
+      const byLower = await queryCollectionViaFirestoreRest(COLLECTIONS.USERS, 'email', cleanSearch, 5);
+      byLower.forEach((d) => candidates.push(d as User));
+      if (rawInput !== cleanSearch) {
+        const byRaw = await queryCollectionViaFirestoreRest(COLLECTIONS.USERS, 'email', rawInput, 5);
+        byRaw.forEach((d) => candidates.push(d as User));
+      }
+    } else {
+      const byId = await queryCollectionViaFirestoreRest(COLLECTIONS.USERS, 'id', rawInput, 5);
+      byId.forEach((d) => candidates.push(d as User));
+      const cleanAcc = rawInput.replace(/^#/, '').toUpperCase();
+      const byAcc = await queryCollectionViaFirestoreRest(COLLECTIONS.USERS, 'linkedAccountNumber', cleanAcc, 5);
+      byAcc.forEach((d) => candidates.push(d as User));
+    }
+    if (candidates.length === 0) return null;
+    return candidates.reduce((acc, item) => mergeUserPair(acc, item));
+  };
+
+  if (isFirestoreReadQuotaExceeded() || isFirestoreTransportPaused()) {
+    return restFindUser().catch(() => null);
+  }
+
   try {
-    return await withReadTimeout(
+    const sdkUser = await withReadTimeout(
       (async () => {
         const candidates: User[] = [];
 
@@ -1881,8 +1904,10 @@ export async function directFindUserInFirestore(emailOrId: string): Promise<User
         if (candidates.length === 0) return null;
         return candidates.reduce((acc, item) => mergeUserPair(acc, item));
       })(),
-      2500
+      5500
     );
+    if (sdkUser) return sdkUser;
+    return await restFindUser().catch(() => null);
   } catch (error) {
     handleTransportOrQuotaFailure(error, 'read');
     if (isPermissionDeniedError(error)) {
@@ -1890,7 +1915,7 @@ export async function directFindUserInFirestore(emailOrId: string): Promise<User
         handleFirestoreError(error, OperationType.GET, COLLECTIONS.USERS);
       } catch {}
     }
-    return null;
+    return restFindUser().catch(() => null);
   }
 }
 
@@ -2148,7 +2173,67 @@ export async function resolveConsumerAccountInFirestore(params: {
   const cleanPhone = normalizePhone11(params.contactNumber);
 
   if (!cleanEmail && !cleanUid && !cleanAcc && !cleanName) return null;
-  if (isFirestoreReadQuotaExceeded() || isFirestoreTransportPaused()) return null;
+
+  const restResolveAccount = async () => {
+    let resolvedUser: User | null = null;
+    if (rawEmail) resolvedUser = await directFindUserInFirestore(rawEmail);
+    else if (cleanUid) resolvedUser = await directFindUserInFirestore(cleanUid);
+    else if (cleanAcc) resolvedUser = await directFindUserInFirestore(cleanAcc);
+
+    const effAcc =
+      cleanAcc ||
+      (resolvedUser && isRealIssuedAccountNumber(resolvedUser.linkedAccountNumber)
+        ? resolvedUser.linkedAccountNumber!.trim().toUpperCase()
+        : '');
+    const effEmail = cleanEmail || (resolvedUser?.email || '').trim().toLowerCase();
+    const effUid = cleanUid || (resolvedUser?.id || '').trim();
+
+    const cands: Consumer[] = [];
+    if (effAcc) {
+      const rAcc = await queryCollectionViaFirestoreRest(COLLECTIONS.CONSUMERS, 'accountNumber', effAcc, 5);
+      rAcc.forEach((d) => cands.push(d as Consumer));
+    }
+    if (effEmail) {
+      const rEmail = await queryCollectionViaFirestoreRest(COLLECTIONS.CONSUMERS, 'email', effEmail, 5);
+      rEmail.forEach((d) => cands.push(d as Consumer));
+    }
+    if (effUid) {
+      const rUid = await queryCollectionViaFirestoreRest(COLLECTIONS.CONSUMERS, 'linkedUserId', effUid, 5);
+      rUid.forEach((d) => cands.push(d as Consumer));
+    }
+
+    let resolvedConsumer: Consumer | null = null;
+    if (cands.length > 0) {
+      cands.sort((a, b) => (isIssuedActiveConsumer(b) ? 1 : 0) - (isIssuedActiveConsumer(a) ? 1 : 0));
+      resolvedConsumer = cands.reduce((acc, item) => mergeConsumerPair(acc, item));
+    }
+
+    const isIssued = isIssuedActiveConsumer(resolvedConsumer);
+    const finalAcc = isIssued && resolvedConsumer ? resolvedConsumer.accountNumber.trim().toUpperCase() : effAcc;
+
+    const notifMap = new Map<string, ConsumerNotification>();
+    const addRestNotifs = (rows: Record<string, any>[]) => {
+      rows.forEach((n) => {
+        if (n && n.title) {
+          notifMap.set(n.id, n as ConsumerNotification);
+        }
+      });
+    };
+    if (finalAcc) addRestNotifs(await queryCollectionViaFirestoreRest(COLLECTIONS.NOTIFICATIONS, 'accountNumber', finalAcc, 30));
+    if (effEmail) addRestNotifs(await queryCollectionViaFirestoreRest(COLLECTIONS.NOTIFICATIONS, 'consumerEmail', effEmail, 30));
+    if (effUid) addRestNotifs(await queryCollectionViaFirestoreRest(COLLECTIONS.NOTIFICATIONS, 'userId', effUid, 30));
+
+    return {
+      isIssued,
+      user: resolvedUser,
+      consumer: resolvedConsumer ? normalizeConsumerRecord(resolvedConsumer) : null,
+      notifications: dedupeNotifications(Array.from(notifMap.values())),
+    };
+  };
+
+  if (isFirestoreReadQuotaExceeded() || isFirestoreTransportPaused()) {
+    return restResolveAccount().catch(() => null);
+  }
 
   try {
     return await withReadTimeout(
@@ -2374,7 +2459,7 @@ export async function resolveConsumerAccountInFirestore(params: {
           notifications,
         };
       })(),
-      2800
+      6000
     );
   } catch (error) {
     handleTransportOrQuotaFailure(error, 'read');
@@ -2383,7 +2468,7 @@ export async function resolveConsumerAccountInFirestore(params: {
         handleFirestoreError(error, OperationType.GET, COLLECTIONS.CONSUMERS);
       } catch {}
     }
-    return null;
+    return restResolveAccount().catch(() => null);
   }
 }
 
@@ -2714,7 +2799,7 @@ export async function fetchConsumerReadingsFromFirestore(params: {
           }
           sdkSuccess = true;
         })(),
-        3500
+        5500
       );
     } catch (error) {
       handleTransportOrQuotaFailure(error, 'read');
@@ -2737,6 +2822,94 @@ export async function fetchConsumerReadingsFromFirestore(params: {
 }
 
 /**
+ * Fetches all documents from a collection via Firestore REST `:runQuery` without needing WebChannel.
+ */
+async function listCollectionViaFirestoreRest(collectionId: string, maxDocs = 500): Promise<Record<string, any>[]> {
+  try {
+    const dbId = firebaseConfig.firestoreDatabaseId || '(default)';
+    const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${dbId}/documents:runQuery?key=${firebaseConfig.apiKey}`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId }],
+          limit: maxDocs,
+        },
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) return [];
+    const rows = await res.json();
+    if (!Array.isArray(rows)) return [];
+    const docs: Record<string, any>[] = [];
+    for (const row of rows) {
+      const decoded = decodeFirestoreRestDocument(row?.document);
+      if (decoded) docs.push(decoded);
+    }
+    return docs;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Fetches active announcements from Cloud Firestore (SDK with HTTPS REST fallback).
+ */
+export async function fetchAnnouncementsFromFirestore(): Promise<Announcement[]> {
+  let docs: Announcement[] = [];
+  if (!isFirestoreReadQuotaExceeded() && !isFirestoreTransportPaused()) {
+    try {
+      const snap = await withReadTimeout(getDocs(query(collection(db, COLLECTIONS.ANNOUNCEMENTS), limit(100))), 5500);
+      snap.forEach((d) => {
+        const item = d.data() as Announcement;
+        if (item) docs.push({ ...item, id: item.id || d.id });
+      });
+    } catch (error) {
+      handleTransportOrQuotaFailure(error, 'read');
+    }
+  }
+  if (docs.length === 0) {
+    const restDocs = await listCollectionViaFirestoreRest(COLLECTIONS.ANNOUNCEMENTS, 100);
+    docs = restDocs as Announcement[];
+  }
+  return sanitizeAnnouncements(docs).sort(compareAnnouncementsCanonical);
+}
+
+/**
+ * Fallback hydration for AdminPortal across core Cloud Firestore collections when WebChannel is paused or slow.
+ */
+export async function fetchAdminCollectionsFallbackFromFirestore(): Promise<{
+  consumers: Consumer[];
+  readings: MeterReading[];
+  readers: MeterReader[];
+  meters: WaterMeter[];
+  announcements: Announcement[];
+  installations: WaterMeterInstallationRequest[];
+  reports: ConsumerReport[];
+}> {
+  const [consumersRaw, readingsRaw, readersRaw, metersRaw, annsRaw, instRaw, reportsRaw] = await Promise.all([
+    listCollectionViaFirestoreRest(COLLECTIONS.CONSUMERS, 1000),
+    listCollectionViaFirestoreRest(COLLECTIONS.READINGS, 1000),
+    listCollectionViaFirestoreRest(COLLECTIONS.READERS, 200),
+    listCollectionViaFirestoreRest(COLLECTIONS.METERS, 500),
+    listCollectionViaFirestoreRest(COLLECTIONS.ANNOUNCEMENTS, 200),
+    listCollectionViaFirestoreRest(COLLECTIONS.INSTALLATIONS, 300),
+    listCollectionViaFirestoreRest(COLLECTIONS.REPORTS, 300),
+  ]);
+
+  return {
+    consumers: (consumersRaw as Consumer[]).filter((c) => !isAccountTerminated(c)).map(normalizeConsumerRecord),
+    readings: readingsRaw as MeterReading[],
+    readers: readersRaw as MeterReader[],
+    meters: metersRaw as WaterMeter[],
+    announcements: sanitizeAnnouncements(annsRaw as Announcement[]),
+    installations: instRaw as WaterMeterInstallationRequest[],
+    reports: reportsRaw as ConsumerReport[],
+  };
+}
+
+/**
  * Fetches the active tariff configuration document (`settings/tariff_config`) from Cloud Firestore
  * (with HTTPS REST fallback if WebChannel is paused) and updates local cache if newer.
  */
@@ -2744,7 +2917,7 @@ export async function fetchTariffConfigFromFirestore(): Promise<Record<string, a
   let cloudCfg: Record<string, any> | null = null;
   if (!isFirestoreReadQuotaExceeded() && !isFirestoreTransportPaused()) {
     try {
-      const snap = await withReadTimeout(getDoc(doc(db, COLLECTIONS.SETTINGS, 'tariff_config')), 3000);
+      const snap = await withReadTimeout(getDoc(doc(db, COLLECTIONS.SETTINGS, 'tariff_config')), 5500);
       if (snap.exists()) {
         cloudCfg = snap.data() as Record<string, any>;
       }
@@ -2757,7 +2930,7 @@ export async function fetchTariffConfigFromFirestore(): Promise<Record<string, a
     try {
       const dbId = firebaseConfig.firestoreDatabaseId || '(default)';
       const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${dbId}/documents/${COLLECTIONS.SETTINGS}/tariff_config?key=${firebaseConfig.apiKey}`;
-      const res = await fetch(url, { signal: AbortSignal.timeout(4000) });
+      const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
       if (res.ok) {
         const docJson = await res.json();
         cloudCfg = decodeFirestoreRestDocument(docJson);

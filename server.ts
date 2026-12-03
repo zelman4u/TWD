@@ -1684,30 +1684,10 @@ app.get(["/api/consumers", "/api/sync/pull", "/api/sync/consumers"], (req, res) 
       readerId: reader ? reader.id : undefined,
       count: list.length,
       consumers: list.map(c => ({
-        accountNumber: c.accountNumber,
-        name: c.name,
-        address: c.address,
-        barangay: c.barangay,
-        barangayId: c.barangayId,
-        sitioZone: c.sitioZone,
-        meterNumber: c.meterNumber, // Tag Number for scanning & auto-matching
+        ...c,
         meterSerial: c.meterNumber,
         meterSerialNumber: c.meterNumber,
-        previousReading: c.previousReading,
-        lastReadingDate: c.lastReadingDate,
         previousReadingDate: c.lastReadingDate,
-        meterSize: c.meterSize,
-        consumerType: c.consumerType,
-        status: c.status,
-        contactNumber: c.contactNumber,
-        email: c.email,
-        rfidTag: c.rfidTag,
-        linkedUserId: c.linkedUserId,
-        registrationDate: c.registrationDate,
-        householdInfo: c.householdInfo,
-        businessName: c.businessName,
-        businessType: c.businessType,
-        isRegistered: c.isRegistered
       })),
       data: list
     });
@@ -4069,6 +4049,8 @@ function getCanonicalBillSettlementServer(
   const isUnpaid = hasOutstandingBalance && !isPartial;
   const isIssued = Boolean(
     bill.status !== "pending" &&
+      bill.status !== "pending_approval" &&
+      bill.status !== "PENDING_SYNC" &&
       bill.status !== "flagged_abnormal" &&
       (bill.isBillingIssued ||
         bill.billingIssuedAt ||
@@ -4132,6 +4114,23 @@ function computeAccountOutstandingBalanceServer(accountIssuedBills: any[], fallb
 
 function normalizeBillingRecordToOfficialBaselineServer(r: any): any {
   if (!r || typeof r !== "object") return r;
+  const stRaw = String(r.status || "").trim();
+  if (
+    (stRaw === "PENDING_SYNC" || stRaw === "pending" || stRaw === "pending_approval" || stRaw === "flagged_abnormal") &&
+    !r.isBillingIssued &&
+    !r.billingIssuedAt &&
+    !r.invoiceNumber &&
+    !hasAuthenticPaymentProofServer(r)
+  ) {
+    return {
+      ...r,
+      isBillingIssued: false,
+      paymentStatus: "unpaid",
+      paidAmount: 0,
+      remainingBalance: 0,
+      isDisconnectionNoticeIssued: false,
+    };
+  }
   const paidAmt = Math.max(0, Math.round(Number(r.paidAmount || 0) * 100) / 100);
   const repairedPeriod = repairMismatchedBillingPeriodServer(r.billingPeriod, r.readingDate, r.dueDate);
   const isLockedBill = Boolean(
@@ -4229,13 +4228,114 @@ function normalizeBillingRecordToOfficialBaselineServer(r: any): any {
   };
 }
 
+function hasAuthenticPaymentProofServer(r: any): boolean {
+  if (!r || typeof r !== "object") return false;
+  const str = (v: any) => (typeof v === "string" ? v.trim() : "");
+  return Boolean(
+    str(r.orNumber) ||
+      str(r.paymentReference) ||
+      str(r.paymentDate) ||
+      str(r.transactionId) ||
+      str(r.paymentReceiptUrl) ||
+      str(r.cashierName) ||
+      str(r.paymentMethod) ||
+      r.receiptStatus === "approved" ||
+      r.receiptStatus === "verified"
+  );
+}
+
+function isUnissuedPendingServer(s: any): boolean {
+  if (!s || typeof s !== "object") return false;
+  const st = String(s.status || "").trim();
+  const isPendingLike =
+    st === "PENDING_SYNC" ||
+    st === "pending" ||
+    st === "pending_approval" ||
+    st === "flagged_abnormal";
+  return Boolean(
+    isPendingLike &&
+      !s.isBillingIssued &&
+      !s.billingIssuedAt &&
+      !s.invoiceNumber &&
+      !hasAuthenticPaymentProofServer(s)
+  );
+}
+
+function pickRicherMediaServer(a?: string, b?: string): string | undefined {
+  const sa = typeof a === "string" ? a.trim() : "";
+  const sb = typeof b === "string" ? b.trim() : "";
+  if (!sa && !sb) return undefined;
+  const isRealA = Boolean(sa && sa !== "[image-cached-locally]");
+  const isRealB = Boolean(sb && sb !== "[image-cached-locally]");
+  if (isRealA !== isRealB) return isRealA ? sa : sb;
+  if (sa.length !== sb.length) return sa.length > sb.length ? sa : sb;
+  return sa >= sb ? sa : sb;
+}
+
+function scoreBilledSnapshotServer(s: any): [number, number, number, number, number, number, string, string, string] {
+  if (!s || typeof s !== "object") return [0, 0, 0, 0, 0, 0, "", "", ""];
+  const odo = computeOdometerServer(
+    s.previousReading,
+    s.currentReading ?? s.presentReading,
+    s.consumption
+  );
+  const isComm = String(s.classification || "").toLowerCase().includes("comm");
+  const officialBasic = odo.consumption <= 0 ? 0 : Math.round(odo.consumption * (isComm ? 25.0 : 10.0) * 100) / 100;
+  const hasProof = hasAuthenticPaymentProofServer(s) ? 1 : 0;
+  const isBilled =
+    s.isBillingIssued ||
+    s.billingIssuedAt ||
+    s.invoiceNumber ||
+    hasProof ||
+    (s.status === "verified" && typeof s.billAmount === "number" && Boolean(s.dueDate))
+      ? 1
+      : 0;
+  const hasOfficialSchema = s.tariffBaselineSchema === "twd_per_m3_v2";
+  const matchesOfficialBasic =
+    typeof s.billAmount === "number" &&
+    !Number.isNaN(s.billAmount) &&
+    Math.abs(s.billAmount - officialBasic) < 0.02;
+  const schemaTier =
+    hasOfficialSchema && matchesOfficialBasic
+      ? 3
+      : matchesOfficialBasic
+        ? 2
+        : hasOfficialSchema
+          ? 1
+          : 0;
+  return [
+    isBilled,
+    hasProof,
+    schemaTier,
+    Number(s.appliedTariffVersion || 1),
+    Math.round((Number(s.billAmount) || 0) * 100),
+    Math.round((Number(s.totalAmount) || 0) * 100),
+    String(s.invoiceNumber || ""),
+    String(s.billingIssuedAt || ""),
+    String(s.dueDate || ""),
+  ];
+}
+
+function compareTuplesDescServer<T extends Array<number | string>>(a: T, b: T): number {
+  for (let i = 0; i < a.length; i++) {
+    const va = a[i];
+    const vb = b[i];
+    if (va === vb) continue;
+    if (typeof va === "number" && typeof vb === "number") return va > vb ? 1 : -1;
+    return String(va) > String(vb) ? 1 : -1;
+  }
+  return 0;
+}
+
 function loadBillingsSyncStore() {
   try {
-    const sourceFile = fs.existsSync(TMP_BILLINGS_SYNC_FILE)
-      ? TMP_BILLINGS_SYNC_FILE
-      : fs.existsSync(BILLINGS_SYNC_FILE)
-        ? BILLINGS_SYNC_FILE
-        : null;
+    const sourceFile = !IS_CLOUD_RUN && fs.existsSync(BILLINGS_SYNC_FILE)
+      ? BILLINGS_SYNC_FILE
+      : fs.existsSync(TMP_BILLINGS_SYNC_FILE)
+        ? TMP_BILLINGS_SYNC_FILE
+        : fs.existsSync(BILLINGS_SYNC_FILE)
+          ? BILLINGS_SYNC_FILE
+          : null;
     if (sourceFile) {
       const raw = fs.readFileSync(sourceFile, "utf8");
       const parsed = JSON.parse(raw);
@@ -4243,7 +4343,23 @@ function loadBillingsSyncStore() {
       if (Array.isArray(parsed)) {
         parsed.forEach((r) => {
           if (r && r.id) {
-            const norm = normalizeBillingRecordToOfficialBaselineServer(r);
+            let candidate = r;
+            // Strip corrupted phantom unverified paid flags left over from legacy caches
+            if (
+              candidate.paymentStatus === "paid" &&
+              Number(candidate.totalAmount || 0) > 0.01 &&
+              !hasAuthenticPaymentProofServer(candidate)
+            ) {
+              const sanitizedTotal = Math.max(0, Math.round(Number(candidate.totalAmount || 0) * 100) / 100);
+              candidate = {
+                ...candidate,
+                paymentStatus: "unpaid",
+                paidAmount: 0,
+                remainingBalance: sanitizedTotal,
+              };
+              migrated = true;
+            }
+            const norm = normalizeBillingRecordToOfficialBaselineServer(candidate);
             if (norm !== r) migrated = true;
             reconciledBillingRecords.set(r.id, norm);
           }
@@ -4305,17 +4421,99 @@ function mergeBillingRecordServer(prev: any, incoming: any): any {
       consumption: odo.consumption,
     });
   }
+
+  const prevPendingUnissued = isUnissuedPendingServer(prev);
+  const incPendingUnissued = isUnissuedPendingServer(incoming);
+  const prevPhantomFromPending =
+    prevPendingUnissued &&
+    (Boolean(incoming.isBillingIssued) || incoming.paymentStatus === "paid" || incoming.status === "verified") &&
+    !hasAuthenticPaymentProofServer(incoming) &&
+    !incoming.invoiceNumber &&
+    !incoming.billingIssuedAt;
+  const incPhantomFromPending =
+    incPendingUnissued &&
+    (Boolean(prev.isBillingIssued) || prev.paymentStatus === "paid" || prev.status === "verified") &&
+    !hasAuthenticPaymentProofServer(prev) &&
+    !prev.invoiceNumber &&
+    !prev.billingIssuedAt;
+  if (prevPhantomFromPending || incPhantomFromPending) {
+    const pendingSide = prevPhantomFromPending ? prev : incoming;
+    const otherSide = prevPhantomFromPending ? incoming : prev;
+    const odoPending = computeOdometerServer(
+      pendingSide.previousReading ?? otherSide.previousReading,
+      pendingSide.currentReading ?? pendingSide.presentReading ?? otherSide.currentReading ?? otherSide.presentReading,
+      pendingSide.consumption ?? otherSide.consumption
+    );
+    return normalizeBillingRecordToOfficialBaselineServer({
+      ...otherSide,
+      ...pendingSide,
+      previousReading: odoPending.previousReading,
+      presentReading: odoPending.currentReading,
+      currentReading: odoPending.currentReading,
+      consumption: odoPending.consumption,
+      status: pendingSide.status || "PENDING_SYNC",
+      isBillingIssued: false,
+      paymentStatus: "unpaid",
+      paidAmount: 0,
+      billAmount: 0,
+      franchiseTax: 0,
+      arrears: 0,
+      totalAmount: 0,
+      remainingBalance: 0,
+      isDisconnectionNoticeIssued: false,
+      imageUrl: pickRicherMediaServer(prev.imageUrl, incoming.imageUrl),
+      meterImageUrl: pickRicherMediaServer(prev.meterImageUrl, incoming.meterImageUrl),
+    });
+  }
+
+  const prevPaidVal = Math.max(0, Math.round(Number(prev.paidAmount || 0) * 100) / 100);
+  const incPaidVal = Math.max(0, Math.round(Number(incoming.paidAmount || 0) * 100) / 100);
+  const maxPaid = Math.max(prevPaidVal, incPaidVal);
+  const prevHasProof = hasAuthenticPaymentProofServer(prev);
+  const incHasProof = hasAuthenticPaymentProofServer(incoming);
+
   const prevBilled = Boolean(
-    prev.isBillingIssued || prev.billingIssuedAt || prev.invoiceNumber || prev.paymentStatus === "paid" || prev.paymentStatus === "partial" || Number(prev.paidAmount || 0) > 0
+    prev.isBillingIssued ||
+      prev.billingIssuedAt ||
+      prev.invoiceNumber ||
+      prevHasProof ||
+      prev.paymentStatus === "partial" ||
+      (prev.paymentStatus === "paid" && prevHasProof) ||
+      (prev.status === "verified" && typeof prev.billAmount === "number" && Boolean(prev.dueDate))
   );
   const incBilled = Boolean(
-    incoming.isBillingIssued || incoming.billingIssuedAt || incoming.invoiceNumber || incoming.paymentStatus === "paid" || incoming.paymentStatus === "partial" || Number(incoming.paidAmount || 0) > 0
+    incoming.isBillingIssued ||
+      incoming.billingIssuedAt ||
+      incoming.invoiceNumber ||
+      incHasProof ||
+      incoming.paymentStatus === "partial" ||
+      (incoming.paymentStatus === "paid" && incHasProof) ||
+      (incoming.status === "verified" && typeof incoming.billAmount === "number" && Boolean(incoming.dueDate))
   );
   const mergedBilled = prevBilled || incBilled;
-  const billedSrc = incBilled ? incoming : prevBilled ? prev : incoming;
-  const altSrc = billedSrc === incoming ? prev : incoming;
-  const maxPaid = Math.round(Math.max(Number(prev.paidAmount || 0), Number(incoming.paidAmount || 0)) * 100) / 100;
-  const effBillAmt = Number(billedSrc.billAmount ?? altSrc.billAmount ?? 0);
+
+  const billedCmp = compareTuplesDescServer(
+    scoreBilledSnapshotServer(prev),
+    scoreBilledSnapshotServer(incoming)
+  );
+  const billedSrc = billedCmp >= 0 ? prev : incoming;
+  const altSrc = billedSrc === prev ? incoming : prev;
+
+  const scorePay = (s: any): [number, number, number, number, string, string] => [
+    hasAuthenticPaymentProofServer(s) ? 1 : 0,
+    s.paymentStatus === "paid" && hasAuthenticPaymentProofServer(s) ? 2 : s.paymentStatus === "partial" ? 1 : 0,
+    Math.round(Number(s.paidAmount || 0) * 100),
+    s.receiptStatus === "verified" || s.receiptStatus === "approved" ? 1 : 0,
+    String(s.orNumber || s.paymentReference || ""),
+    String(s.paymentDate || ""),
+  ];
+  const payPrimary = compareTuplesDescServer(scorePay(prev), scorePay(incoming)) >= 0 ? prev : incoming;
+  const paySecondary = payPrimary === prev ? incoming : prev;
+
+  const effBillAmt =
+    typeof billedSrc.billAmount === "number" && !Number.isNaN(billedSrc.billAmount) && billedSrc.billAmount >= 0
+      ? Math.round(billedSrc.billAmount * 100) / 100
+      : Math.round(Number(altSrc.billAmount || 0) * 100) / 100;
   const effFranchiseTax =
     typeof (billedSrc.franchiseTax ?? altSrc.franchiseTax) === "number"
       ? Math.round(Number(billedSrc.franchiseTax ?? altSrc.franchiseTax) * 100) / 100
@@ -4328,55 +4526,82 @@ function mergeBillingRecordServer(prev: any, incoming: any): any {
       ? Math.round(candidateTotal * 100) / 100
       : canonicalGross;
   const isZeroMerged = effTotalAmt <= 0.01;
+  const bothClaimPaid = prev.paymentStatus === "paid" && incoming.paymentStatus === "paid";
+  const prevClaimPaid = prev.paymentStatus === "paid" || (prevPaidVal > 0 && effTotalAmt - prevPaidVal <= 0.01);
+  const incClaimPaid = incoming.paymentStatus === "paid" || (incPaidVal > 0 && effTotalAmt - incPaidVal <= 0.01);
+  const verifiedPaidMax = Math.max(
+    prevHasProof || prev.paymentStatus === "partial" ? prevPaidVal : 0,
+    incHasProof || incoming.paymentStatus === "partial" ? incPaidVal : 0,
+    bothClaimPaid ? maxPaid : 0
+  );
   const isPaid =
-    prev.paymentStatus === "paid" ||
-    incoming.paymentStatus === "paid" ||
     isZeroMerged ||
-    effTotalAmt - maxPaid <= 0.01;
-  const isPartial = !isPaid && (prev.paymentStatus === "partial" || incoming.paymentStatus === "partial" || maxPaid > 0);
+    bothClaimPaid ||
+    (prevClaimPaid && prevHasProof) ||
+    (incClaimPaid && incHasProof) ||
+    (verifiedPaidMax > 0 && effTotalAmt - verifiedPaidMax <= 0.01);
+  const effectivePaid = isPaid ? (isZeroMerged ? verifiedPaidMax : Math.max(effTotalAmt, verifiedPaidMax)) : verifiedPaidMax;
+  const isPartial = !isPaid && (effectivePaid > 0 || prev.paymentStatus === "partial" || incoming.paymentStatus === "partial");
 
   const rawCurr = billedSrc.currentReading ?? billedSrc.presentReading ?? altSrc.currentReading ?? altSrc.presentReading ?? 0;
   const candPrev = billedSrc.previousReading ?? altSrc.previousReading ?? 0;
   const odoMerged = computeOdometerServer(candPrev, rawCurr, billedSrc.consumption ?? altSrc.consumption);
+  const mergedReadingDate = billedSrc.readingDate || altSrc.readingDate;
+  const mergedDueDate = billedSrc.dueDate || altSrc.dueDate;
+  const mergedBillingPeriod =
+    repairMismatchedBillingPeriodServer(billedSrc.billingPeriod || altSrc.billingPeriod, mergedReadingDate, mergedDueDate) ||
+    billedSrc.billingPeriod ||
+    altSrc.billingPeriod;
 
   return normalizeBillingRecordToOfficialBaselineServer({
-    ...prev,
-    ...incoming,
+    ...altSrc,
+    ...billedSrc,
     previousReading: odoMerged.previousReading,
     presentReading: odoMerged.currentReading,
     currentReading: odoMerged.currentReading,
     consumption: odoMerged.consumption,
-    isBillingIssued: mergedBilled ? true : Boolean(incoming.isBillingIssued ?? prev.isBillingIssued),
-    billingIssuedAt: incoming.billingIssuedAt || prev.billingIssuedAt,
-    billingIssuedBy: incoming.billingIssuedBy || prev.billingIssuedBy,
-    invoiceNumber: incoming.invoiceNumber || prev.invoiceNumber,
-    dueDate: billedSrc.dueDate || altSrc.dueDate,
+    readingDate: mergedReadingDate,
+    billingPeriod: mergedBillingPeriod,
+    submittedAt: billedSrc.submittedAt || altSrc.submittedAt,
+    isBillingIssued: mergedBilled ? true : Boolean(billedSrc.isBillingIssued ?? altSrc.isBillingIssued),
+    billingIssuedAt: billedSrc.billingIssuedAt || altSrc.billingIssuedAt,
+    billingIssuedBy: billedSrc.billingIssuedBy || altSrc.billingIssuedBy,
+    invoiceNumber: billedSrc.invoiceNumber || altSrc.invoiceNumber,
+    dueDate: mergedDueDate,
     billAmount: effBillAmt,
     totalAmount: effTotalAmt,
     franchiseTax: effFranchiseTax,
     arrears: effArrears,
     penaltyAmount: billedSrc.penaltyAmount ?? altSrc.penaltyAmount,
     amountAfterDueDate: billedSrc.amountAfterDueDate ?? altSrc.amountAfterDueDate,
+    appliedTariffVersion: Math.max(Number(prev.appliedTariffVersion || 1), Number(incoming.appliedTariffVersion || 1)),
     status:
       prev.status === "cancelled" || incoming.status === "cancelled"
         ? "cancelled"
         : mergedBilled || prev.status === "verified" || incoming.status === "verified"
           ? "verified"
-          : (incoming.status || prev.status),
-    paymentStatus: isPaid ? "paid" : isPartial ? "partial" : (incoming.paymentStatus || prev.paymentStatus || "unpaid"),
-    paidAmount: isPaid ? (isZeroMerged ? maxPaid : Math.max(effTotalAmt, maxPaid)) : maxPaid > 0 ? maxPaid : (prev.paidAmount ?? incoming.paidAmount ?? 0),
+          : (billedSrc.status ?? altSrc.status),
+    paymentStatus: isPaid ? "paid" : isPartial ? "partial" : "unpaid",
+    paidAmount: effectivePaid > 0 ? effectivePaid : 0,
     remainingBalance: isPaid
       ? 0
-      : Math.max(0, Math.round((effTotalAmt - maxPaid) * 100) / 100),
-    ...(isPaid ? { isDisconnectionNoticeIssued: false } : {}),
-    orNumber: incoming.orNumber || prev.orNumber,
-    paymentReference: incoming.paymentReference || prev.paymentReference || incoming.orNumber || prev.orNumber,
-    paymentDate: incoming.paymentDate || prev.paymentDate,
-    paymentMethod: incoming.paymentMethod || prev.paymentMethod,
-    cashierName: incoming.cashierName || prev.cashierName,
-    transactionId: incoming.transactionId || prev.transactionId,
-    paymentReceiptUrl: incoming.paymentReceiptUrl || prev.paymentReceiptUrl,
-    tariffBaselineSchema: incoming.tariffBaselineSchema || prev.tariffBaselineSchema || "twd_per_m3_v2",
+      : Math.max(0, Math.round((effTotalAmt - effectivePaid) * 100) / 100),
+    isDisconnectionNoticeIssued: isPaid
+      ? false
+      : Boolean(prev.isDisconnectionNoticeIssued || incoming.isDisconnectionNoticeIssued),
+    orNumber: payPrimary.orNumber || paySecondary.orNumber,
+    paymentReference: payPrimary.paymentReference || paySecondary.paymentReference || payPrimary.orNumber || paySecondary.orNumber,
+    paymentDate: payPrimary.paymentDate || paySecondary.paymentDate,
+    paymentMethod: payPrimary.paymentMethod || paySecondary.paymentMethod,
+    cashierName: payPrimary.cashierName || paySecondary.cashierName,
+    transactionId: payPrimary.transactionId || paySecondary.transactionId,
+    paymentReceiptUrl: payPrimary.paymentReceiptUrl || paySecondary.paymentReceiptUrl,
+    receiptUploadDate: payPrimary.receiptUploadDate || paySecondary.receiptUploadDate,
+    receiptStatus: payPrimary.receiptStatus || paySecondary.receiptStatus,
+    receiptNotes: payPrimary.receiptNotes || paySecondary.receiptNotes,
+    imageUrl: pickRicherMediaServer(prev.imageUrl, incoming.imageUrl),
+    meterImageUrl: pickRicherMediaServer(prev.meterImageUrl, incoming.meterImageUrl),
+    tariffBaselineSchema: "twd_per_m3_v2",
   });
 }
 
@@ -6698,7 +6923,14 @@ function reconcileConsumerDisconnectionStateServer(
   const accUpper = String(consumer.accountNumber).replace(/^#/, "").trim().toUpperCase();
   const sourceBills = preFilteredAccountBills || Array.from(reconciledBillingRecords.values());
   const accountIssuedBills = sourceBills.filter((b) => {
-    if (!b || b.status === "cancelled" || b.status === "pending" || b.status === "flagged_abnormal") return false;
+    if (
+      !b ||
+      b.status === "cancelled" ||
+      b.status === "pending" ||
+      b.status === "pending_approval" ||
+      b.status === "PENDING_SYNC" ||
+      b.status === "flagged_abnormal"
+    ) return false;
     const bAcc = String(b.accountNumber || "").replace(/^#/, "").trim().toUpperCase();
     if (bAcc !== accUpper) return false;
     return Boolean(
@@ -6795,14 +7027,29 @@ function reconcileConsumerDisconnectionStateServer(
     }
     return { changed, daysOverdue: maxDaysOverdue, unpaidCycles: overdueCycles, totalOverdueAmount };
   } else {
-    // Clear stale bill-level disconnection flags if account does not exceed threshold
-    accountIssuedBills.forEach((b) => {
-      if (b.isDisconnectionNoticeIssued === true) {
-        b.isDisconnectionNoticeIssued = false;
-      }
-    });
+    // Only restore an existing Disconnection Notice if full bill ledger is hydrated and genuinely settled / partial
+    const expectedUnpaidCycles = Number(consumer.unpaidCyclesCount || 0);
+    const missingFullBillLedger =
+      accountIssuedBills.length === 0 ||
+      (expectedUnpaidCycles >= 2 && accountIssuedBills.length < expectedUnpaidCycles);
+    const hasKnownZeroBalance =
+      Number(consumer.outstandingBalance || 0) <= 0.5 &&
+      expectedUnpaidCycles === 0 &&
+      !consumer.disconnectionNoticeDate;
+    if (isCurrentlyNotice && missingFullBillLedger && !hasKnownZeroBalance) {
+      return { changed, daysOverdue: maxDaysOverdue, unpaidCycles: overdueCycles || expectedUnpaidCycles, totalOverdueAmount };
+    }
+
+    // Clear stale bill-level disconnection flags if account genuinely does not exceed threshold
+    if (accountIssuedBills.length > 0) {
+      accountIssuedBills.forEach((b) => {
+        if (b.isDisconnectionNoticeIssued === true) {
+          b.isDisconnectionNoticeIssued = false;
+        }
+      });
+    }
     // Balance is zero/settled, partial payment halted notice, or fewer than 2 overdue cycles
-    if (isCurrentlyNotice) {
+    if (isCurrentlyNotice && (accountIssuedBills.length > 0 || hasKnownZeroBalance)) {
       consumer.status = "active";
       consumer.statusUpdatedAt = new Date().toISOString();
       consumer.disconnectionNoticeDate = undefined;
@@ -7952,18 +8199,36 @@ async function syncWithSystemSitePeer(forceAll = false): Promise<void> {
       for (const br of bList) {
         if (!br || !br.id) continue;
         const prev = reconciledBillingRecords.get(br.id);
-        const merged = mergeBillingRecordServer(prev, br);
+        // Never accept unverified phantom `paid` state from older peer deployments lacking authentic payment proof
+        let sanitizedBr = br;
+        if (
+          br.paymentStatus === "paid" &&
+          Number(br.totalAmount || 0) > 0.01 &&
+          !hasAuthenticPaymentProofServer(br)
+        ) {
+          if (isUnissuedPendingServer(prev)) {
+            continue;
+          }
+          const baseTotal = Math.max(0, Math.round(Number(br.totalAmount || 0) * 100) / 100);
+          sanitizedBr = {
+            ...br,
+            paymentStatus: "unpaid",
+            paidAmount: 0,
+            remainingBalance: baseTotal,
+          };
+        }
+        const merged = mergeBillingRecordServer(prev, sanitizedBr);
         if (!prev || JSON.stringify(prev) !== JSON.stringify(merged)) {
           reconciledBillingRecords.set(br.id, merged);
           billingsChanged = true;
         }
-        // If a pending mobile reading was billed on System Site, mark it approved & notify Mobile Terminal
+        // If a pending mobile reading was billed on System Site (and isn't unissued PENDING_SYNC locally), mark approved
         const mIdx = pendingMobileReadings.findIndex(r => r.id === br.id && r.status !== "approved");
-        if (mIdx >= 0 && (br.isBillingIssued || br.status === "verified")) {
+        if (mIdx >= 0 && !isUnissuedPendingServer(merged) && (sanitizedBr.isBillingIssued || sanitizedBr.status === "verified")) {
           pendingMobileReadings[mIdx].status = "approved";
-          pendingMobileReadings[mIdx].approvedBy = br.billingIssuedBy || "TWD System Admin";
+          pendingMobileReadings[mIdx].approvedBy = sanitizedBr.billingIssuedBy || "TWD System Admin";
           storeChanged = true;
-          forwardReadingDecisionToMobileTerminal(br.id, "approve", br.billingIssuedBy || "TWD System Admin").catch(() => {});
+          forwardReadingDecisionToMobileTerminal(br.id, "approve", sanitizedBr.billingIssuedBy || "TWD System Admin").catch(() => {});
         }
       }
     }
@@ -8677,14 +8942,24 @@ async function hydrateServerStateFromFirestore(): Promise<void> {
       for (const fsDoc of fsReadings) {
         const id = String(fsDoc?.id || "").trim();
         if (!id) continue;
-        const normalizedFsDoc = { ...fsDoc, id };
+        const normalizedFsDoc: Record<string, any> = { ...fsDoc, id };
         const existing = reconciledBillingRecords.get(id);
         if (!existing) {
           reconciledBillingRecords.set(id, mergeBillingRecordServer(null, normalizedFsDoc));
           billingsChanged = true;
         } else {
-          // Preserve existing server-reconciled amounts while accepting any higher/newer paid status from Firestore
-          const merged = mergeBillingRecordServer(normalizedFsDoc, existing);
+          // If local/cache held an unverified phantom paid record while Firestore says unpaid/PENDING_SYNC, heal it
+          const existingToMerge =
+            existing.paymentStatus === "paid" &&
+            !hasAuthenticPaymentProofServer(existing) &&
+            normalizedFsDoc.paymentStatus !== "paid"
+              ? {
+                  ...existing,
+                  paymentStatus: normalizedFsDoc.paymentStatus || "unpaid",
+                  paidAmount: Number(normalizedFsDoc.paidAmount || 0),
+                }
+              : existing;
+          const merged = mergeBillingRecordServer(normalizedFsDoc, existingToMerge);
           if (JSON.stringify(existing) !== JSON.stringify(merged)) {
             reconciledBillingRecords.set(id, merged);
             billingsChanged = true;
@@ -8707,9 +8982,10 @@ async function hydrateServerStateFromFirestore(): Promise<void> {
         const idx = syncedConsumers.findIndex((sc) => {
           const scAcc = String(sc.accountNumber || "").replace(/^#/, "").trim().toUpperCase();
           const scEmail = String(sc.email || "").trim().toLowerCase();
+          const sameOrUnissuedAcc = !isIssuedAccountNumberServer(fcAcc) || !isIssuedAccountNumberServer(scAcc) || fcAcc === scAcc;
           if (isIssuedAccountNumberServer(fcAcc) && isIssuedAccountNumberServer(scAcc) && fcAcc === scAcc) return true;
-          if (fcEmail && scEmail && fcEmail === scEmail && (!isIssuedAccountNumberServer(fcAcc) || !isIssuedAccountNumberServer(scAcc) || fcAcc === scAcc)) return true;
-          if (fcUid && sc.linkedUserId && fcUid === sc.linkedUserId) return true;
+          if (fcEmail && scEmail && fcEmail === scEmail && sameOrUnissuedAcc) return true;
+          if (fcUid && sc.linkedUserId && fcUid === sc.linkedUserId && sameOrUnissuedAcc) return true;
           return false;
         });
 
@@ -8827,7 +9103,155 @@ async function hydrateServerStateFromFirestore(): Promise<void> {
       // Non-fatal
     }
 
-    // 4. Reconcile consumer balances & 2-month grace period notices with hydrated readings
+    // 3b. Hydrate portal user accounts (`users`) so logins & password updates sync across cold-started servers
+    try {
+      const fsUsers = await queryFirestoreCollectionViaRestServer("users", 1000);
+      for (const fu of fsUsers) {
+        if (!fu || (!fu.email && !fu.id)) continue;
+        if (String(fu.role || "").toLowerCase() === "admin") continue;
+        const fuEmail = String(fu.email || "").trim().toLowerCase();
+        const fuId = String(fu.id || "").trim();
+        const fuAcc = fu.linkedAccountNumber ? String(fu.linkedAccountNumber).replace(/^#/, "").trim().toUpperCase() : "";
+        const uIdx = syncedPortalUsers.findIndex(
+          (u) => (fuEmail && u.email && u.email.toLowerCase() === fuEmail) || (fuId && u.id === fuId)
+        );
+        if (uIdx === -1) {
+          syncedPortalUsers.push({
+            id: fuId || `user-${Date.now()}`,
+            email: fuEmail,
+            name: String(fu.name || "Consumer"),
+            password: fu.password ? String(fu.password) : undefined,
+            passwordUpdatedAt: typeof fu.passwordUpdatedAt === "number" ? fu.passwordUpdatedAt : undefined,
+            role: (fu.role as PortalSyncUser["role"]) || "consumer",
+            status: (fu.status as PortalSyncUser["status"]) || (isIssuedAccountNumberServer(fuAcc) ? "active" : "pending_approval"),
+            linkedAccountNumber: isIssuedAccountNumberServer(fuAcc) ? fuAcc : undefined,
+            contactNumber: fu.contactNumber ? String(fu.contactNumber) : undefined,
+            registrationDate: fu.registrationDate ? String(fu.registrationDate) : undefined,
+          });
+          portalChanged = true;
+        } else {
+          const ex = syncedPortalUsers[uIdx];
+          const exPwTs = Number(ex.passwordUpdatedAt || 0);
+          const fuPwTs = Number(fu.passwordUpdatedAt || 0);
+          const nextPw = fuPwTs > exPwTs || (!ex.password && fu.password) ? String(fu.password || ex.password || "") : ex.password;
+          const nextAcc = isIssuedAccountNumberServer(fuAcc) && !isIssuedAccountNumberServer(ex.linkedAccountNumber)
+            ? fuAcc
+            : ex.linkedAccountNumber;
+          const nextStatus = isIssuedAccountNumberServer(nextAcc) ? "active" : ex.status;
+          if (
+            nextPw !== ex.password ||
+            Math.max(exPwTs, fuPwTs) !== exPwTs ||
+            nextAcc !== ex.linkedAccountNumber ||
+            nextStatus !== ex.status
+          ) {
+            syncedPortalUsers[uIdx] = {
+              ...ex,
+              password: nextPw,
+              passwordUpdatedAt: Math.max(exPwTs, fuPwTs) || undefined,
+              linkedAccountNumber: nextAcc,
+              status: nextStatus,
+            };
+            portalChanged = true;
+          }
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+
+    // 3c. Hydrate staff / field meter readers (`readers`)
+    try {
+      const fsReaders = await queryFirestoreCollectionViaRestServer("readers", 300);
+      for (const fr of fsReaders) {
+        if (!fr || (!fr.id && !fr.username && !fr.name)) continue;
+        if (isStaffTerminated(fr.id) || isStaffTerminated(fr.employeeId) || isStaffTerminated(fr.username) || isStaffTerminated(fr.name)) {
+          continue;
+        }
+        const rIdx = registeredStaff.findIndex(
+          (x) =>
+            (fr.id && x.id?.toLowerCase() === String(fr.id).toLowerCase()) ||
+            (fr.username && x.username?.toLowerCase() === String(fr.username).toLowerCase()) ||
+            (fr.name && x.name?.toLowerCase() === String(fr.name).toLowerCase())
+        );
+        if (rIdx === -1) {
+          registeredStaff.push(fr as MobileReader);
+          portalChanged = true;
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+
+    // 3d. Hydrate water meters (`meters`)
+    try {
+      const fsMeters = await queryFirestoreCollectionViaRestServer("meters", 500);
+      for (const fm of fsMeters) {
+        if (!fm || !fm.meterNumber) continue;
+        const cleanNum = String(fm.meterNumber).trim().toUpperCase();
+        const mIdx = syncedMeters.findIndex((x) => x.meterNumber.toUpperCase() === cleanNum);
+        if (mIdx === -1) {
+          syncedMeters.push({ ...(fm as SyncedWaterMeter), meterNumber: cleanNum });
+          portalChanged = true;
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+
+    // 3e. Hydrate announcements (`announcements`)
+    try {
+      const fsAnns = await queryFirestoreCollectionViaRestServer("announcements", 200);
+      for (const fa of fsAnns) {
+        if (!fa || !fa.id || deletedServerAnnouncementIds.includes(String(fa.id)) || isTransactionalServerAnnouncementItem(fa)) {
+          continue;
+        }
+        if (!inMemoryAnnouncements.some((a) => a.id === fa.id)) {
+          inMemoryAnnouncements.push(fa);
+          portalChanged = true;
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+
+    // 3f. Hydrate notifications (`notifications`), installations (`installations`), and reports (`reports`)
+    try {
+      const [fsNotifs, fsInsts, fsReports] = await Promise.all([
+        queryFirestoreCollectionViaRestServer("notifications", 1000),
+        queryFirestoreCollectionViaRestServer("installations", 300),
+        queryFirestoreCollectionViaRestServer("reports", 300),
+      ]);
+      if (fsNotifs.length > 0) {
+        const beforeLen = inMemoryNotifications.length;
+        const merged = dedupeServerNotifications([
+          ...inMemoryNotifications,
+          ...(fsNotifs as ServerConsumerNotification[]),
+        ]);
+        if (merged.length !== beforeLen) {
+          inMemoryNotifications = merged;
+          portalChanged = true;
+        }
+      }
+      for (const fi of fsInsts) {
+        if (!fi || !fi.id) continue;
+        if (!inMemoryInstallations.some((x) => x.id === fi.id || (fi.applicationNumber && x.applicationNumber === fi.applicationNumber))) {
+          inMemoryInstallations.push(fi);
+          portalChanged = true;
+        }
+      }
+      for (const fp of fsReports) {
+        if (!fp || !fp.id) continue;
+        if (!inMemoryReports.some((x) => x.id === fp.id || (fp.ticketNumber && x.ticketNumber === fp.ticketNumber))) {
+          inMemoryReports.push(fp as ServerConsumerReport);
+          portalChanged = true;
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+
+    // 4. Reconcile consumer-user links, balances & 2-month grace period notices with hydrated readings
+    reconcileAllServerConsumersAndUsers();
     syncedConsumers.forEach((consumer) => {
       if (reconcileConsumerDisconnectionStateServer(consumer).changed) {
         portalChanged = true;
@@ -8848,8 +9272,8 @@ async function hydrateServerStateFromFirestore(): Promise<void> {
 
 // Boot live outbound System Site + Mobile Field Terminal WebSockets & periodic 45s reconciliation AFTER HTTP port is bound
 function startBackgroundPeerBridges() {
-  setTimeout(() => {
-    hydrateServerStateFromFirestore().catch(() => {});
+  setTimeout(async () => {
+    await hydrateServerStateFromFirestore().catch(() => {});
     connectMobileTerminalWebSocket();
     connectSystemSiteWebSocket();
     runFullMobileBridgeSync(true).catch(() => {});

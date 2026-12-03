@@ -563,11 +563,16 @@ export function normalizeReadingToOfficialBaseline<
     ? reading.anomalyReason || 'High Usage / Condition Alert — Verify'
     : reading.anomalyReason;
 
+  const isPendingUnissuedStatus =
+    baseNormalizedStatus === 'PENDING_SYNC' ||
+    baseNormalizedStatus === 'pending' ||
+    baseNormalizedStatus === 'flagged_abnormal';
   const isIssuedOrPaid =
-    isOfficialBillIssued(reading) ||
-    reading.paymentStatus === 'paid' ||
-    reading.paymentStatus === 'partial' ||
-    (typeof reading.paidAmount === 'number' && reading.paidAmount > 0);
+    !isPendingUnissuedStatus &&
+    (isOfficialBillIssued(reading) ||
+      reading.paymentStatus === 'paid' ||
+      reading.paymentStatus === 'partial' ||
+      (typeof reading.paidAmount === 'number' && reading.paidAmount > 0));
 
   if (reading.tariffBaselineSchema === OFFICIAL_TARIFF_BASELINE_SCHEMA) {
     const needsAnomalyUpgrade =
@@ -664,15 +669,18 @@ export function normalizeReadingToOfficialBaseline<
       ? 'Commercial'
       : 'Residential';
 
-  // Unbilled pending readings without billAmount yet
+  // Unbilled pending readings without billAmount yet (or PENDING_SYNC unissued readings)
   if (
-    reading.billAmount === undefined &&
     !isIssuedOrPaid &&
-    (reading.status === 'pending' || reading.status === 'flagged_abnormal')
+    (resolvedUnbilledStatus === 'pending' ||
+      resolvedUnbilledStatus === 'flagged_abnormal' ||
+      resolvedUnbilledStatus === 'PENDING_SYNC')
   ) {
     return {
       ...reading,
       status: resolvedUnbilledStatus,
+      isBillingIssued: false,
+      paymentStatus: 'unpaid',
       ...(shouldFlagHighUsage ? { isAnomaly: true, anomalyReason: resolvedAnomalyReason } : {}),
       previousReading: prev,
       presentReading: curr,
@@ -960,6 +968,8 @@ export function isOfficialBillIssued(
   if (
     reading.status === 'cancelled' ||
     reading.status === 'pending' ||
+    reading.status === 'pending_approval' ||
+    reading.status === 'PENDING_SYNC' ||
     reading.status === 'flagged_abnormal'
   ) {
     return false;
@@ -1703,8 +1713,118 @@ export function allocatePaymentOldestFirst(
 }
 
 /**
- * Merges two snapshots of the same MeterReading (e.g. local vs server/Firestore) without ever
- * dropping 2% Franchise Tax, losing partial payments, or causing sudden number jumps.
+ * Verifies whether a reading snapshot contains authentic payment evidence (Official Receipt,
+ * payment reference, payment date/method, cashier, transaction ID, or verified/approved receipt).
+ * Prevents phantom corrupted `paymentStatus: "paid"` caches lacking proof from erasing unpaid balances.
+ */
+export function hasAuthenticPaymentProof(r: any): boolean {
+  if (!r || typeof r !== 'object') return false;
+  const str = (v: any) => (typeof v === 'string' ? v.trim() : '');
+  return Boolean(
+    str(r.orNumber) ||
+      str(r.paymentReference) ||
+      str(r.paymentDate) ||
+      str(r.transactionId) ||
+      str(r.paymentReceiptUrl) ||
+      str(r.cashierName) ||
+      str(r.paymentMethod) ||
+      r.receiptStatus === 'approved' ||
+      r.receiptStatus === 'verified'
+  );
+}
+
+function isUnissuedPendingReadingSnapshot(s: any): boolean {
+  if (!s || typeof s !== 'object') return false;
+  const st = String(s.status || '').trim();
+  const isPendingLike =
+    st === 'PENDING_SYNC' ||
+    st === 'pending' ||
+    st === 'pending_approval' ||
+    st === 'flagged_abnormal';
+  return Boolean(
+    isPendingLike &&
+      !s.isBillingIssued &&
+      !s.billingIssuedAt &&
+      !s.invoiceNumber &&
+      !hasAuthenticPaymentProof(s)
+  );
+}
+
+function pickRicherMediaField(a?: string, b?: string): string | undefined {
+  const sa = typeof a === 'string' ? a.trim() : '';
+  const sb = typeof b === 'string' ? b.trim() : '';
+  if (!sa && !sb) return undefined;
+  const isRealA = Boolean(sa && sa !== '[image-cached-locally]');
+  const isRealB = Boolean(sb && sb !== '[image-cached-locally]');
+  if (isRealA !== isRealB) return isRealA ? sa : sb;
+  if (sa.length !== sb.length) return sa.length > sb.length ? sa : sb;
+  return sa >= sb ? sa : sb;
+}
+
+function scoreBilledSnapshotDeterministically(s: any): [number, number, number, number, number, number, string, string, string] {
+  if (!s || typeof s !== 'object') return [0, 0, 0, 0, 0, 0, '', '', ''];
+  const odo = computeOdometerConsumption(
+    s.previousReading,
+    s.currentReading ?? s.presentReading,
+    s.consumption
+  );
+  const cls: 'Residential' | 'Commercial' =
+    s.classification === 'Commercial' || s.classification === 'COMM' ? 'Commercial' : 'Residential';
+  const officialBasic = calculateWaterTariff(odo.consumption, cls, DEFAULT_TARIFF_CONFIG);
+  const hasProof = hasAuthenticPaymentProof(s) ? 1 : 0;
+  const isBilled =
+    s.isBillingIssued ||
+    s.billingIssuedAt ||
+    s.invoiceNumber ||
+    hasProof ||
+    (s.status === 'verified' && typeof s.billAmount === 'number' && Boolean(s.dueDate))
+      ? 1
+      : 0;
+  const hasOfficialSchema = s.tariffBaselineSchema === OFFICIAL_TARIFF_BASELINE_SCHEMA;
+  const matchesOfficialBasic =
+    typeof s.billAmount === 'number' &&
+    !Number.isNaN(s.billAmount) &&
+    Math.abs(s.billAmount - officialBasic) < 0.02;
+  const schemaTier =
+    hasOfficialSchema && matchesOfficialBasic
+      ? 3
+      : matchesOfficialBasic
+        ? 2
+        : hasOfficialSchema
+          ? 1
+          : 0;
+  const tariffVer = Number(s.appliedTariffVersion || 1);
+  const billCents = Math.round((Number(s.billAmount) || 0) * 100);
+  const totalCents = Math.round((Number(s.totalAmount) || 0) * 100);
+  return [
+    isBilled,
+    hasProof,
+    schemaTier,
+    tariffVer,
+    billCents,
+    totalCents,
+    String(s.invoiceNumber || ''),
+    String(s.billingIssuedAt || ''),
+    String(s.dueDate || ''),
+  ];
+}
+
+function compareSnapshotTuplesDesc<T extends Array<number | string>>(a: T, b: T): number {
+  for (let i = 0; i < a.length; i++) {
+    const va = a[i];
+    const vb = b[i];
+    if (va === vb) continue;
+    if (typeof va === 'number' && typeof vb === 'number') {
+      return va > vb ? 1 : -1;
+    }
+    return String(va) > String(vb) ? 1 : -1;
+  }
+  return 0;
+}
+
+/**
+ * Merges two snapshots of the same MeterReading (e.g. local vs server/Firestore) commutatively
+ * without ever dropping 2% Franchise Tax, accepting phantom unverified payments, or ping-ponging values.
  */
 export function mergeReadingRecordCanonical<T extends Record<string, any>>(prev: T | null | undefined, incoming: T): T {
   if (!prev) {
@@ -1722,41 +1842,99 @@ export function mergeReadingRecordCanonical<T extends Record<string, any>>(prev:
     } as any) as unknown as T;
   }
 
+  const prevPendingUnissued = isUnissuedPendingReadingSnapshot(prev);
+  const incPendingUnissued = isUnissuedPendingReadingSnapshot(incoming);
+  const prevPhantomFromPending =
+    prevPendingUnissued &&
+    (Boolean(incoming.isBillingIssued) || incoming.paymentStatus === 'paid' || incoming.status === 'verified') &&
+    !hasAuthenticPaymentProof(incoming) &&
+    !incoming.invoiceNumber &&
+    !incoming.billingIssuedAt;
+  const incPhantomFromPending =
+    incPendingUnissued &&
+    (Boolean(prev.isBillingIssued) || prev.paymentStatus === 'paid' || prev.status === 'verified') &&
+    !hasAuthenticPaymentProof(prev) &&
+    !prev.invoiceNumber &&
+    !prev.billingIssuedAt;
+  const isPhantomPendingConflict = prevPhantomFromPending || incPhantomFromPending;
+
+  if (isPhantomPendingConflict) {
+    const pendingSide = prevPhantomFromPending ? prev : incoming;
+    const otherSide = prevPhantomFromPending ? incoming : prev;
+    const odoPending = computeOdometerConsumption(
+      pendingSide.previousReading ?? otherSide.previousReading,
+      pendingSide.currentReading ?? pendingSide.presentReading ?? otherSide.currentReading ?? otherSide.presentReading,
+      pendingSide.consumption ?? otherSide.consumption
+    );
+    const cleanedPending = {
+      ...otherSide,
+      ...pendingSide,
+      previousReading: odoPending.previousReading,
+      presentReading: odoPending.currentReading,
+      currentReading: odoPending.currentReading,
+      consumption: odoPending.consumption,
+      status: pendingSide.status || 'PENDING_SYNC',
+      isBillingIssued: false,
+      paymentStatus: 'unpaid',
+      paidAmount: 0,
+      billAmount: 0,
+      franchiseTax: 0,
+      arrears: 0,
+      totalAmount: 0,
+      remainingBalance: 0,
+      isDisconnectionNoticeIssued: false,
+      imageUrl: pickRicherMediaField(prev.imageUrl, incoming.imageUrl),
+      meterImageUrl: pickRicherMediaField(prev.meterImageUrl, incoming.meterImageUrl),
+    };
+    return normalizeReadingToOfficialBaseline(cleanedPending as any) as unknown as T;
+  }
+
   const prevPaidVal = Math.max(0, Math.round((Number(prev.paidAmount) || 0) * 100) / 100);
   const incPaidVal = Math.max(0, Math.round((Number(incoming.paidAmount) || 0) * 100) / 100);
   const maxPaid = Math.max(prevPaidVal, incPaidVal);
+  const prevHasProof = hasAuthenticPaymentProof(prev);
+  const incHasProof = hasAuthenticPaymentProof(incoming);
 
   const prevBilled = Boolean(
     prev.isBillingIssued ||
       prev.billingIssuedAt ||
       prev.invoiceNumber ||
-      prev.paymentStatus === 'paid' ||
+      prevHasProof ||
       prev.paymentStatus === 'partial' ||
-      prevPaidVal > 0
+      (prev.paymentStatus === 'paid' && prevHasProof) ||
+      (prev.status === 'verified' && typeof prev.billAmount === 'number' && Boolean(prev.dueDate))
   );
   const incBilled = Boolean(
     incoming.isBillingIssued ||
       incoming.billingIssuedAt ||
       incoming.invoiceNumber ||
-      incoming.paymentStatus === 'paid' ||
+      incHasProof ||
       incoming.paymentStatus === 'partial' ||
-      incPaidVal > 0
+      (incoming.paymentStatus === 'paid' && incHasProof) ||
+      (incoming.status === 'verified' && typeof incoming.billAmount === 'number' && Boolean(incoming.dueDate))
   );
   const mergedBillingIssued = prevBilled || incBilled;
 
-  const billedSource = incBilled ? incoming : prevBilled ? prev : incoming;
-  const fallbackBilled = billedSource === incoming ? prev : incoming;
+  // Commutative billed snapshot selection: official baseline schema & canonical billAmount always beat legacy values
+  const billedCmp = compareSnapshotTuplesDesc(
+    scoreBilledSnapshotDeterministically(prev),
+    scoreBilledSnapshotDeterministically(incoming)
+  );
+  const billedSource = billedCmp >= 0 ? prev : incoming;
+  const fallbackBilled = billedSource === prev ? incoming : prev;
 
-  // Prefer payment metadata from whichever snapshot has higher paidAmount (or incoming on tie when incoming has payment metadata)
-  const paymentPrimary =
-    incPaidVal > prevPaidVal ||
-    (incPaidVal === prevPaidVal &&
-      (incoming.paymentStatus === 'paid' ||
-        (incoming.paymentStatus === 'partial' && prev.paymentStatus !== 'paid') ||
-        Boolean(incoming.orNumber)))
-      ? incoming
-      : prev;
-  const paymentSecondary = paymentPrimary === incoming ? prev : incoming;
+  // Commutative payment snapshot selection: verified payment proof & higher verified paidAmount always win
+  const scorePayment = (s: any): [number, number, number, number, string, string] => [
+    hasAuthenticPaymentProof(s) ? 1 : 0,
+    s.paymentStatus === 'paid' && hasAuthenticPaymentProof(s) ? 2 : s.paymentStatus === 'partial' ? 1 : 0,
+    Math.round((Number(s.paidAmount) || 0) * 100),
+    s.receiptStatus === 'verified' || s.receiptStatus === 'approved' ? 1 : 0,
+    String(s.orNumber || s.paymentReference || ''),
+    String(s.paymentDate || ''),
+  ];
+  const payCmp = compareSnapshotTuplesDesc(scorePayment(prev), scorePayment(incoming));
+  const paymentPrimary = payCmp >= 0 ? prev : incoming;
+  const paymentSecondary = paymentPrimary === prev ? incoming : prev;
 
   const rawCurr =
     billedSource.currentReading ??
@@ -1778,13 +1956,15 @@ export function mergeReadingRecordCanonical<T extends Record<string, any>>(prev:
       : 'Residential';
 
   const mergedBillAmountRaw =
-    Number(billedSource.billAmount || fallbackBilled.billAmount || 0) ||
-    prev.billAmount ||
-    incoming.billAmount;
+    typeof billedSource.billAmount === 'number' && !Number.isNaN(billedSource.billAmount) && billedSource.billAmount >= 0
+      ? billedSource.billAmount
+      : fallbackBilled.billAmount;
   const basicCharge =
     typeof mergedBillAmountRaw === 'number' && !Number.isNaN(mergedBillAmountRaw) && mergedBillAmountRaw > 0
       ? Math.round(mergedBillAmountRaw * 100) / 100
-      : calculateWaterTariff(odoMerged.consumption, cls);
+      : billedSource.billAmount === 0 && Number(billedSource.arrears ?? fallbackBilled.arrears ?? 0) > 0
+        ? 0
+        : calculateWaterTariff(odoMerged.consumption, cls);
 
   const rawFTax = billedSource.franchiseTax ?? fallbackBilled.franchiseTax;
   const franchiseTax =
@@ -1796,7 +1976,7 @@ export function mergeReadingRecordCanonical<T extends Record<string, any>>(prev:
   const arrears = Math.max(0, Math.round((Number(rawArrears) || 0) * 100) / 100);
   const canonicalGross = Math.round((basicCharge + franchiseTax + arrears) * 100) / 100;
 
-  const candidateTotal = Number(billedSource.totalAmount || fallbackBilled.totalAmount || 0);
+  const candidateTotal = Number(billedSource.totalAmount ?? fallbackBilled.totalAmount ?? 0);
   const mergedTotalAmount =
     candidateTotal > 0 && !(franchiseTax > 0 && Math.abs(candidateTotal - basicCharge) < 0.015)
       ? Math.round(candidateTotal * 100) / 100
@@ -1809,12 +1989,22 @@ export function mergeReadingRecordCanonical<T extends Record<string, any>>(prev:
   const amountAfterDueDate = Math.round((mergedTotalAmount + penaltyAmount) * 100) / 100;
 
   const isZeroMerged = mergedTotalAmount <= 0.01;
+  const bothClaimPaid = prev.paymentStatus === 'paid' && incoming.paymentStatus === 'paid';
+  const prevClaimPaid = prev.paymentStatus === 'paid' || (prevPaidVal > 0 && mergedTotalAmount - prevPaidVal <= 0.01);
+  const incClaimPaid = incoming.paymentStatus === 'paid' || (incPaidVal > 0 && mergedTotalAmount - incPaidVal <= 0.01);
+  const verifiedPaidMax = Math.max(
+    prevHasProof || prev.paymentStatus === 'partial' ? prevPaidVal : 0,
+    incHasProof || incoming.paymentStatus === 'partial' ? incPaidVal : 0,
+    bothClaimPaid ? maxPaid : 0
+  );
   const isPaid =
-    prev.paymentStatus === 'paid' ||
-    incoming.paymentStatus === 'paid' ||
     isZeroMerged ||
-    mergedTotalAmount - maxPaid <= 0.01;
-  const effectivePaid = isPaid ? (isZeroMerged ? maxPaid : Math.max(maxPaid, mergedTotalAmount)) : maxPaid;
+    bothClaimPaid ||
+    (prevClaimPaid && prevHasProof) ||
+    (incClaimPaid && incHasProof) ||
+    (verifiedPaidMax > 0 && mergedTotalAmount - verifiedPaidMax <= 0.01);
+
+  const effectivePaid = isPaid ? (isZeroMerged ? verifiedPaidMax : Math.max(verifiedPaidMax, mergedTotalAmount)) : verifiedPaidMax;
   const isPartial =
     !isPaid &&
     (effectivePaid > 0 || prev.paymentStatus === 'partial' || incoming.paymentStatus === 'partial');
@@ -1822,37 +2012,50 @@ export function mergeReadingRecordCanonical<T extends Record<string, any>>(prev:
     ? 0
     : Math.max(0, Math.round((mergedTotalAmount - effectivePaid) * 100) / 100);
 
+  const pickField = <K extends string>(key: K) => billedSource[key] ?? fallbackBilled[key];
+  const pickStr = (key: string) => billedSource[key] || fallbackBilled[key];
+  const mergedReadingDate = pickStr('readingDate');
+  const mergedDueDate = pickStr('dueDate');
+  const mergedBillingPeriod =
+    repairMismatchedBillingPeriod(pickStr('billingPeriod'), mergedReadingDate, mergedDueDate) ||
+    pickStr('billingPeriod');
+
   const mergedRecord = {
-    ...prev,
-    ...incoming,
+    ...fallbackBilled,
+    ...billedSource,
     classification: billedSource.classification || fallbackBilled.classification || cls,
     previousReading: odoMerged.previousReading,
     presentReading: odoMerged.currentReading,
     currentReading: odoMerged.currentReading,
     consumption: odoMerged.consumption,
-    submittedAt: incoming.submittedAt || prev.submittedAt,
-    isBillingIssued: mergedBillingIssued ? true : Boolean(incoming.isBillingIssued ?? prev.isBillingIssued),
-    billingIssuedAt: incoming.billingIssuedAt || prev.billingIssuedAt,
-    billingIssuedBy: incoming.billingIssuedBy || prev.billingIssuedBy,
-    invoiceNumber: incoming.invoiceNumber || prev.invoiceNumber,
-    dueDate: billedSource.dueDate || fallbackBilled.dueDate,
+    readingDate: mergedReadingDate,
+    billingPeriod: mergedBillingPeriod,
+    submittedAt: pickStr('submittedAt'),
+    isBillingIssued: mergedBillingIssued ? true : Boolean(billedSource.isBillingIssued ?? fallbackBilled.isBillingIssued),
+    billingIssuedAt: pickStr('billingIssuedAt'),
+    billingIssuedBy: pickStr('billingIssuedBy'),
+    invoiceNumber: pickStr('invoiceNumber'),
+    dueDate: mergedDueDate,
     billAmount: basicCharge,
     franchiseTax,
     arrears,
     totalAmount: mergedTotalAmount,
     penaltyAmount,
     amountAfterDueDate,
+    appliedTariffVersion: Math.max(Number(prev.appliedTariffVersion || 1), Number(incoming.appliedTariffVersion || 1)),
     tariffBaselineSchema: OFFICIAL_TARIFF_BASELINE_SCHEMA,
     status:
       prev.status === 'cancelled' || incoming.status === 'cancelled'
         ? 'cancelled'
         : mergedBillingIssued || prev.status === 'verified' || incoming.status === 'verified'
           ? 'verified'
-          : incoming.status || prev.status,
-    paymentStatus: isPaid ? 'paid' : isPartial ? 'partial' : incoming.paymentStatus || prev.paymentStatus || 'unpaid',
-    paidAmount: effectivePaid > 0 ? effectivePaid : prev.paidAmount ?? incoming.paidAmount,
+          : pickField('status'),
+    paymentStatus: isPaid ? 'paid' : isPartial ? 'partial' : 'unpaid',
+    paidAmount: effectivePaid > 0 ? effectivePaid : 0,
     remainingBalance: computedRemaining,
-    ...(isPaid ? { isDisconnectionNoticeIssued: false } : {}),
+    isDisconnectionNoticeIssued: isPaid
+      ? false
+      : Boolean(prev.isDisconnectionNoticeIssued || incoming.isDisconnectionNoticeIssued),
     orNumber: paymentPrimary.orNumber || paymentSecondary.orNumber,
     paymentReference: paymentPrimary.paymentReference || paymentSecondary.paymentReference,
     paymentDate: paymentPrimary.paymentDate || paymentSecondary.paymentDate,
@@ -1863,8 +2066,8 @@ export function mergeReadingRecordCanonical<T extends Record<string, any>>(prev:
     receiptUploadDate: paymentPrimary.receiptUploadDate || paymentSecondary.receiptUploadDate,
     receiptStatus: paymentPrimary.receiptStatus || paymentSecondary.receiptStatus,
     receiptNotes: paymentPrimary.receiptNotes || paymentSecondary.receiptNotes,
-    imageUrl: incoming.imageUrl || prev.imageUrl,
-    meterImageUrl: incoming.meterImageUrl || prev.meterImageUrl,
+    imageUrl: pickRicherMediaField(prev.imageUrl, incoming.imageUrl),
+    meterImageUrl: pickRicherMediaField(prev.meterImageUrl, incoming.meterImageUrl),
   };
 
   return normalizeReadingToOfficialBaseline(mergedRecord as any) as unknown as T;

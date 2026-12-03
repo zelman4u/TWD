@@ -1573,6 +1573,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
       if (record) {
         const nowIssued = isConsumerRecordIssued(record);
         const wasPendingBefore = wasAccountPendingRef.current;
+        let shouldCommitRecordAtEnd = false;
 
         if (nowIssued) {
           const normalizedRecord: Consumer =
@@ -1604,10 +1605,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
             if (!lastAnnouncedAccountRef.current) {
               lastAnnouncedAccountRef.current = normalizedAccUpper;
             }
-            if (JSON.stringify(consumerRecordRef.current) !== JSON.stringify(record)) {
-              consumerRecordRef.current = record;
-              setConsumerRecord(record);
-            }
+            shouldCommitRecordAtEnd = true;
           }
 
           // Reconcile confirmed local record once per issued account with backend REST store (never write to Firestore in polling loop)
@@ -1799,8 +1797,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
           const canonicalAccountBal = canonicalDelinquency.outstandingBalance;
           if (Math.abs((record.outstandingBalance || 0) - canonicalAccountBal) > 0.009) {
             record = { ...record, outstandingBalance: canonicalAccountBal };
-            consumerRecordRef.current = record;
-            setConsumerRecord(record);
+            shouldCommitRecordAtEnd = true;
           }
         }
 
@@ -1892,16 +1889,23 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
         );
 
         const isCurrentlyNotice = record.status === 'Disconnection Notice' || (record.status as string) === 'disconnection_notice';
-        const isConfirmedZeroOrSettled =
-          canonicalDelinquency.outstandingBalance <= 0.5 &&
-          (hasCompletedFirstRemoteBillSyncRef.current || hasCompletedFirestoreReadingsSyncRef.current || issuedBills.length > 0 || Number(record.outstandingBalance || 0) <= 0.5);
         const hasCompletedAllBillSyncs =
           hasCompletedFirstRemoteBillSyncRef.current && hasCompletedFirestoreReadingsSyncRef.current;
+        const expectedUnpaidCycles = Number(record.unpaidCyclesCount || 0);
+        const missingExpectedBillLedger =
+          issuedBills.length === 0 ||
+          (expectedUnpaidCycles >= 2 && issuedBills.length < expectedUnpaidCycles);
+        const isConfirmedZeroOrSettled =
+          hasCompletedAllBillSyncs &&
+          !missingExpectedBillLedger &&
+          canonicalDelinquency.outstandingBalance <= 0.5 &&
+          (issuedBills.length > 0 || Number(record.outstandingBalance || 0) <= 0.5);
         const shouldAutoRestoreNotice =
           isCurrentlyNotice &&
           (hasPartialGoodwill ||
             isConfirmedZeroOrSettled ||
             (hasCompletedAllBillSyncs &&
+              !missingExpectedBillLedger &&
               issuedBills.length > 0 &&
               !has2MonthsOverdue &&
               canonicalDelinquency.overdueBills.length === 0));
@@ -1918,8 +1922,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
             gracePeriodOverdueDays: 0,
             unpaidCyclesCount: 0,
           };
-          consumerRecordRef.current = record;
-          setConsumerRecord(record);
+          shouldCommitRecordAtEnd = true;
           const currentAll = mockDb.getConsumers();
           const target = currentAll.find(c => c.accountNumber === record.accountNumber);
           if (target && (target.status === 'Disconnection Notice' || (target.status as string) === 'disconnection_notice')) {
@@ -1938,6 +1941,11 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
             apiClient.reconcileConsumers([restoredRec]).catch(() => {});
             pushIssuedConsumerToFirestore(restoredRec, undefined, undefined, false).catch(() => {});
           }
+        }
+
+        if (shouldCommitRecordAtEnd && JSON.stringify(consumerRecordRef.current) !== JSON.stringify(record)) {
+          consumerRecordRef.current = record;
+          setConsumerRecord(record);
         }
 
         if (has2MonthsOverdue && unpaidList.length > 0 && !isExtensionActive && record.status !== 'disconnected') {

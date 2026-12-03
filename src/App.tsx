@@ -15,7 +15,18 @@ import { User } from './types';
 import { LoadingProvider, useLoading } from './context/LoadingContext';
 import { ToastProvider, useToast } from './context/ToastContext';
 import { startGracePeriodScanner, stopGracePeriodScanner } from './services/gracePeriodScannerService';
-import { ensureRealtimeFirestoreListeners } from './services/firebaseDb';
+import {
+  ensureRealtimeFirestoreListeners,
+  fetchAnnouncementsFromFirestore,
+  fetchTariffConfigFromFirestore,
+} from './services/firebaseDb';
+import { apiClient } from './services/apiClient';
+import {
+  getActiveTariffConfig,
+  isOfficialBaselineSchemaConfig,
+  saveActiveTariffConfig,
+  WaterTariffConfig,
+} from './utils/tariffCalculator';
 
 const pageMotionVariants = {
   initial: { opacity: 0, y: 10, scale: 0.996 },
@@ -70,8 +81,35 @@ function AppContent() {
           setCurrentPage('landing');
         }
 
-        // Load master list of announcements
+        // Load master list of announcements and sync latest public bulletins + tariff config
         setAnnouncements(mockDb.getAnnouncements());
+        apiClient.getAnnouncements({ skipLogging: true })
+          .then((res) => {
+            if (res?.announcements && Array.isArray(res.announcements) && res.announcements.length > 0) {
+              setAnnouncements(mockDb.mergeExternalAnnouncements(res.announcements));
+            }
+          })
+          .catch(() => {});
+        fetchAnnouncementsFromFirestore()
+          .then((fsAnns) => {
+            if (Array.isArray(fsAnns) && fsAnns.length > 0) {
+              setAnnouncements(mockDb.mergeExternalAnnouncements(fsAnns));
+            }
+          })
+          .catch(() => {});
+        const applyRemoteTariff = (cfg: any) => {
+          if (
+            cfg &&
+            isOfficialBaselineSchemaConfig(cfg) &&
+            (Number(cfg.version || 0) > Number(getActiveTariffConfig().version || 0) ||
+              (Number(cfg.version || 0) === Number(getActiveTariffConfig().version || 0) &&
+                new Date(cfg.updatedAt || 0).getTime() > new Date(getActiveTariffConfig().updatedAt || 0).getTime()))
+          ) {
+            saveActiveTariffConfig(cfg as WaterTariffConfig);
+          }
+        };
+        apiClient.getTariffConfig({ skipLogging: true }).then((res) => applyRemoteTariff(res?.config)).catch(() => {});
+        fetchTariffConfigFromFirestore().then(applyRemoteTariff).catch(() => {});
       } catch (err) {
         console.error("Initialization error:", err);
       } finally {
@@ -87,8 +125,9 @@ function AppContent() {
     // Start background service to scan account statuses for 3-month grace period compliance
     startGracePeriodScanner(60000);
 
-    // Listen for database updates (e.g. admin issuing IDs or updating status)
+    // Listen for database updates (e.g. admin issuing IDs or updating status/announcements)
     const handleDbSync = () => {
+      setAnnouncements(mockDb.getAnnouncements());
       const liveCurrent = mockDb.getCurrentUser();
       if (liveCurrent) {
         setCurrentUser(prev => {

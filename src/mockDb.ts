@@ -2309,7 +2309,10 @@ export const mockDb = {
     const merged = sanitizeMultiBillDuplicateArrears(
       Array.from(map.values())
     ).sort(compareReadingsCanonical);
-    setStored(KEYS.READINGS, merged);
+    const sortedLocal = sanitizeMultiBillDuplicateArrears([...localList]).sort(compareReadingsCanonical);
+    if (JSON.stringify(sortedLocal) !== JSON.stringify(merged)) {
+      setStored(KEYS.READINGS, merged);
+    }
     return rehydrateValueFromSessionImages(merged);
   },
   generateBillRecord: (params: {
