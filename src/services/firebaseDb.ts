@@ -69,7 +69,7 @@ import {
 import {
   mergeReadingRecordCanonical,
   sanitizeMultiBillDuplicateArrears,
-  computeAccountOutstandingBalance,
+  evaluateCanonicalAccountDelinquency,
 } from '../utils/tariffCalculator';
 
 export enum OperationType {
@@ -196,7 +196,9 @@ export function normalizeConsumerRecord(c: Consumer): Consumer {
     const normalizedStatus: Consumer['status'] =
       !rawStatus || isPendingConsumerStatus(rawStatus)
         ? 'active'
-        : c.status;
+        : rawStatus === 'disconnection_notice'
+          ? 'Disconnection Notice'
+          : c.status;
     return {
       ...c,
       accountNumber: accNum,
@@ -269,6 +271,7 @@ const STRING_SCHEMA_KEYS: Record<string, number> = {
   serialNumber: 64,
   installedBy: 200,
   statusUpdatedAt: 64,
+  profileUpdatedAt: 64,
   disconnectionNoticeDate: 64,
   disconnectionCutoffDate: 64,
   blockReason: 500,
@@ -635,12 +638,20 @@ function mergeUserPair(a: User, b: User): User {
   const chosenPassword = chooseBPassword ? b.password || a.password : a.password || b.password;
   const chosenPwTs = Math.max(aPwTs, bPwTs);
 
+  const aProfTs = a.profileUpdatedAt ? Date.parse(a.profileUpdatedAt) || 0 : 0;
+  const bProfTs = b.profileUpdatedAt ? Date.parse(b.profileUpdatedAt) || 0 : 0;
+  const profileOwner = aProfTs > bProfTs ? a : b;
+  const profileFallback = profileOwner === a ? b : a;
+  const maxProfTs = Math.max(aProfTs, bProfTs);
+
   return applyUserPasswordOverride({
     ...a,
     ...b,
     id: preferredId,
-    email: (b.email || a.email || '').trim(),
-    name: b.name || a.name,
+    email: (profileOwner.email || profileFallback.email || '').trim(),
+    name: profileOwner.name || profileFallback.name,
+    contactNumber: profileOwner.contactNumber ?? profileFallback.contactNumber,
+    ...(maxProfTs > 0 ? { profileUpdatedAt: new Date(maxProfTs).toISOString() } : {}),
     role: a.role === 'admin' || b.role === 'admin' ? 'admin' : b.role || a.role || 'consumer',
     status: preferredStatus,
     linkedAccountNumber: preferredAcc,
@@ -695,13 +706,48 @@ function mergeConsumerPair(existing: Consumer, incoming: Consumer): Consumer {
         ? 'Disconnection Notice'
         : otherRaw;
 
+    const maxRecordedBal = Math.max(
+      Number(existing.outstandingBalance ?? 0),
+      Number(incoming.outstandingBalance ?? 0)
+    );
+    const hasApprovedExtension =
+      (statusOwner.extensionStatus === 'approved' &&
+        Boolean(statusOwner.extensionGrantedUntil) &&
+        new Date(statusOwner.extensionGrantedUntil!).getTime() >= new Date().setHours(0, 0, 0, 0)) ||
+      (otherOwner.extensionStatus === 'approved' &&
+        Boolean(otherOwner.extensionGrantedUntil) &&
+        new Date(otherOwner.extensionGrantedUntil!).getTime() >= new Date().setHours(0, 0, 0, 0));
+
     if (exTs !== inTs) {
-      resolvedStatus = ownerNorm;
+      if (
+        ownerNorm === 'active' &&
+        otherNorm === 'Disconnection Notice' &&
+        maxRecordedBal > 0.5 &&
+        Number(statusOwner.outstandingBalance ?? maxRecordedBal) > 0.5 &&
+        !hasApprovedExtension
+      ) {
+        resolvedStatus = 'Disconnection Notice';
+      } else {
+        resolvedStatus = ownerNorm;
+      }
     } else {
       const effBal = Number(incoming.outstandingBalance ?? existing.outstandingBalance ?? 0);
-      if (effBal <= 0.5 && (ownerNorm === 'active' || otherNorm === 'active') &&
-          (ownerNorm === 'Disconnection Notice' || otherNorm === 'Disconnection Notice')) {
+      if (
+        effBal <= 0.5 &&
+        maxRecordedBal <= 0.5 &&
+        (existing.unpaidCyclesCount || 0) === 0 &&
+        (incoming.unpaidCyclesCount || 0) === 0 &&
+        (ownerNorm === 'active' || otherNorm === 'active') &&
+        (ownerNorm === 'Disconnection Notice' || otherNorm === 'Disconnection Notice')
+      ) {
         resolvedStatus = 'active';
+      } else if (
+        ownerNorm !== 'disconnected' &&
+        otherNorm !== 'disconnected' &&
+        (ownerNorm === 'Disconnection Notice' || otherNorm === 'Disconnection Notice') &&
+        !hasApprovedExtension
+      ) {
+        resolvedStatus = 'Disconnection Notice';
       } else {
         resolvedStatus = ownerNorm;
       }
@@ -713,11 +759,28 @@ function mergeConsumerPair(existing: Consumer, incoming: Consumer): Consumer {
   const maxStatusTs = Math.max(exTs, inTs);
   const clearNoticeFields = resolvedStatus === 'active';
 
+  const exProfTs = existing.profileUpdatedAt ? Date.parse(existing.profileUpdatedAt) || 0 : 0;
+  const inProfTs = incoming.profileUpdatedAt ? Date.parse(incoming.profileUpdatedAt) || 0 : 0;
+  const profileOwner = exProfTs > inProfTs ? existing : exProfTs < inProfTs ? incoming : primary;
+  const profileFallback = profileOwner === primary ? secondary : primary;
+  const maxProfTs = Math.max(exProfTs, inProfTs);
+
   return {
     ...secondary,
     ...primary,
     accountNumber: mergedAcc,
     meterNumber: mergedMeter,
+    name: profileOwner.name || profileFallback.name || '',
+    address: profileOwner.address || profileFallback.address || '',
+    barangay: profileOwner.barangay || profileFallback.barangay,
+    barangayId: profileOwner.barangayId || profileFallback.barangayId,
+    sitioZone: profileOwner.sitioZone ?? profileFallback.sitioZone,
+    contactNumber: profileOwner.contactNumber ?? profileFallback.contactNumber ?? '',
+    email: profileOwner.email || profileFallback.email || '',
+    householdInfo: profileOwner.householdInfo ?? profileFallback.householdInfo,
+    businessName: profileOwner.businessName ?? profileFallback.businessName,
+    businessType: profileOwner.businessType ?? profileFallback.businessType,
+    ...(maxProfTs > 0 ? { profileUpdatedAt: new Date(maxProfTs).toISOString() } : {}),
     status: resolvedStatus,
     ...(maxStatusTs > 0 ? { statusUpdatedAt: new Date(maxStatusTs).toISOString() } : {}),
     disconnectionNoticeDate: clearNoticeFields ? undefined : statusOwner.disconnectionNoticeDate ?? otherOwner.disconnectionNoticeDate,
@@ -729,9 +792,7 @@ function mergeConsumerPair(existing: Consumer, incoming: Consumer): Consumer {
     extensionGrantedUntil: statusOwner.extensionGrantedUntil ?? otherOwner.extensionGrantedUntil,
     extensionDays: statusOwner.extensionDays ?? otherOwner.extensionDays,
     extensionReason: statusOwner.extensionReason ?? otherOwner.extensionReason,
-    email: primary.email || secondary.email || '',
     linkedUserId: primary.linkedUserId || secondary.linkedUserId,
-    contactNumber: primary.contactNumber || secondary.contactNumber || '',
     applicationNumber: primary.applicationNumber || secondary.applicationNumber,
     hasExistingMeter: primary.hasExistingMeter ?? secondary.hasExistingMeter,
     installationRequestId: primary.installationRequestId || secondary.installationRequestId,
@@ -1030,7 +1091,7 @@ export function startRealtimeFirestoreListeners() {
                   const c = finalMergedConsumers[i];
                   if (!isRealIssuedAccountNumber(c.accountNumber)) continue;
                   const cAccUpper = c.accountNumber.trim().toUpperCase();
-                  const hasIssuedBills = allReads.some(
+                  const accountIssuedBills = allReads.filter(
                     (r) =>
                       r &&
                       r.status !== 'cancelled' &&
@@ -1043,10 +1104,20 @@ export function startRealtimeFirestoreListeners() {
                           r.paymentStatus === 'partial'
                       )
                   );
-                  if (hasIssuedBills) {
-                    const exactBal = computeAccountOutstandingBalance(allReads, c.accountNumber, c.consumerType);
+                  const expectedUnpaidCycles = Number(c.unpaidCyclesCount || 0);
+                  const hasCompleteLedger =
+                    accountIssuedBills.length > 0 &&
+                    (expectedUnpaidCycles < 2 || accountIssuedBills.length >= expectedUnpaidCycles);
+                  const isExtActive = Boolean(
+                    c.extensionStatus === 'approved' &&
+                      c.extensionGrantedUntil &&
+                      new Date(c.extensionGrantedUntil).getTime() >= new Date().setHours(0, 0, 0, 0)
+                  );
+                  if (accountIssuedBills.length > 0) {
+                    const delinq = evaluateCanonicalAccountDelinquency(accountIssuedBills, c, c.consumerType);
+                    const exactBal = delinq.outstandingBalance;
                     const isNotice = c.status === 'Disconnection Notice' || (c.status as string) === 'disconnection_notice';
-                    if (isNotice && exactBal <= 0.5) {
+                    if (isNotice && hasCompleteLedger && (exactBal <= 0.5 || delinq.hasPartialGoodwill || (!delinq.isGracePeriodNoticeEligible && delinq.overdueBills.length === 0))) {
                       finalMergedConsumers[i] = {
                         ...c,
                         outstandingBalance: exactBal,
@@ -1058,6 +1129,14 @@ export function startRealtimeFirestoreListeners() {
                         gracePeriodOverdueDays: 0,
                         unpaidCyclesCount: 0,
                       };
+                    } else if (!isNotice && c.status !== 'disconnected' && !isExtActive && exactBal > 0.5 && delinq.isGracePeriodNoticeEligible) {
+                      finalMergedConsumers[i] = {
+                        ...c,
+                        outstandingBalance: exactBal,
+                        status: 'Disconnection Notice',
+                        statusUpdatedAt: c.statusUpdatedAt || new Date().toISOString(),
+                        unpaidCyclesCount: delinq.overdueBills.length,
+                      };
                     } else {
                       finalMergedConsumers[i] = {
                         ...c,
@@ -1066,7 +1145,9 @@ export function startRealtimeFirestoreListeners() {
                     }
                   } else if (
                     (c.status === 'Disconnection Notice' || (c.status as string) === 'disconnection_notice') &&
-                    Number(c.outstandingBalance || 0) <= 0.5
+                    Number(c.outstandingBalance || 0) <= 0.5 &&
+                    expectedUnpaidCycles === 0 &&
+                    !c.disconnectionNoticeDate
                   ) {
                     finalMergedConsumers[i] = {
                       ...c,
@@ -1406,7 +1487,7 @@ export function startRealtimeFirestoreListeners() {
                 const nextCons = consList.map((c) => {
                   if (!isRealIssuedAccountNumber(c.accountNumber)) return c;
                   const cAccUpper = c.accountNumber.trim().toUpperCase();
-                  const hasIssuedBills = finalReadings.some(
+                  const accountIssuedBills = finalReadings.filter(
                     (r) =>
                       r &&
                       r.status !== 'cancelled' &&
@@ -1419,10 +1500,18 @@ export function startRealtimeFirestoreListeners() {
                           r.paymentStatus === 'partial'
                       )
                   );
-                  if (!hasIssuedBills) return c;
-                  const exactBal = computeAccountOutstandingBalance(finalReadings, c.accountNumber, c.consumerType);
+                  if (accountIssuedBills.length === 0) return c;
+                  const expectedUnpaidCycles = Number(c.unpaidCyclesCount || 0);
+                  const hasCompleteLedger = expectedUnpaidCycles < 2 || accountIssuedBills.length >= expectedUnpaidCycles;
+                  const delinq = evaluateCanonicalAccountDelinquency(accountIssuedBills, c, c.consumerType);
+                  const exactBal = delinq.outstandingBalance;
                   const isNotice = c.status === 'Disconnection Notice' || (c.status as string) === 'disconnection_notice';
-                  if (isNotice && exactBal <= 0.5) {
+                  const isExtActive = Boolean(
+                    c.extensionStatus === 'approved' &&
+                      c.extensionGrantedUntil &&
+                      new Date(c.extensionGrantedUntil).getTime() >= new Date().setHours(0, 0, 0, 0)
+                  );
+                  if (isNotice && hasCompleteLedger && (exactBal <= 0.5 || delinq.hasPartialGoodwill || (!delinq.isGracePeriodNoticeEligible && delinq.overdueBills.length === 0))) {
                     consUpdated = true;
                     return {
                       ...c,
@@ -1434,6 +1523,16 @@ export function startRealtimeFirestoreListeners() {
                       blockReason: undefined,
                       gracePeriodOverdueDays: 0,
                       unpaidCyclesCount: 0,
+                    };
+                  }
+                  if (!isNotice && c.status !== 'disconnected' && !isExtActive && exactBal > 0.5 && delinq.isGracePeriodNoticeEligible) {
+                    consUpdated = true;
+                    return {
+                      ...c,
+                      outstandingBalance: exactBal,
+                      status: 'Disconnection Notice' as const,
+                      statusUpdatedAt: c.statusUpdatedAt || new Date().toISOString(),
+                      unpaidCyclesCount: delinq.overdueBills.length,
                     };
                   }
                   if (Math.abs((c.outstandingBalance || 0) - exactBal) > 0.009) {

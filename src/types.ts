@@ -17,6 +17,7 @@ export interface User {
   contactNumber?: string;
   password?: string;
   passwordUpdatedAt?: number;
+  profileUpdatedAt?: string;
   registrationDate?: string;
 }
 
@@ -86,6 +87,7 @@ export interface Consumer {
   lastConsumption?: number;
   lastReadingDate?: string;
   statusUpdatedAt?: string;
+  profileUpdatedAt?: string;
 }
 
 export interface MeterReader {

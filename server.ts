@@ -365,6 +365,7 @@ interface MobileConsumerSync {
   id?: string;
   outstandingBalance?: number;
   statusUpdatedAt?: string;
+  profileUpdatedAt?: string;
   disconnectionNoticeDate?: string;
   disconnectionCutoffDate?: string;
   blockReason?: string;
@@ -382,6 +383,7 @@ interface PortalSyncUser {
   name: string;
   password?: string;
   passwordUpdatedAt?: number;
+  profileUpdatedAt?: string;
   role: "admin" | "consumer" | "staff" | "cashier" | "meter_reader";
   status: "active" | "inactive" | "pending_approval" | "pending_installation" | "installation_not_scheduled";
   linkedAccountNumber?: string;
@@ -2210,27 +2212,32 @@ app.post("/api/consumers", (req, res) => {
 // PATCH /api/consumers/:identifier - Update / Issue IDs for Consumer
 app.patch("/api/consumers/:identifier", (req, res) => {
   try {
-    const { identifier } = req.params;
-    const updates = req.body || {};
+    const rawIdentifier = String(req.params.identifier || "").trim();
+    const cleanAccId = rawIdentifier.replace(/^#/, "").trim().toUpperCase();
+    const cleanLowerId = rawIdentifier.toLowerCase();
+    const updates = { ...(req.body || {}) };
 
-    const idx = syncedConsumers.findIndex(c => 
-      (c.accountNumber && c.accountNumber === identifier) || 
-      (c.email && c.email.toLowerCase() === identifier.toLowerCase()) ||
-      (c.linkedUserId && c.linkedUserId === identifier)
+    const idx = syncedConsumers.findIndex(c =>
+      (c.accountNumber && c.accountNumber.replace(/^#/, "").trim().toUpperCase() === cleanAccId) ||
+      (c.email && c.email.trim().toLowerCase() === cleanLowerId) ||
+      (c.linkedUserId && c.linkedUserId.trim() === rawIdentifier) ||
+      (c.id && String(c.id).trim() === rawIdentifier)
     );
 
     if (idx < 0) {
       return res.status(404).json({
         success: false,
-        message: `Consumer ${identifier} not found in registry.`
+        message: `Consumer ${rawIdentifier} not found in registry.`
       });
     }
 
     const currentConsumer = syncedConsumers[idx];
+    const incomingPhoneRaw = updates.contactNumber !== undefined ? String(updates.contactNumber).trim() : undefined;
+    const existingPhoneRaw = String(currentConsumer.contactNumber || "").trim();
 
-    // Validate & check duplicate phone number when contactNumber is updated
-    if (updates.contactNumber !== undefined && String(updates.contactNumber).trim() !== "") {
-      const cleanPhone = normalizePhone11Server(updates.contactNumber);
+    // Validate & check duplicate phone number ONLY when contactNumber is actually changed to a new non-empty value
+    if (incomingPhoneRaw !== undefined && incomingPhoneRaw !== "" && incomingPhoneRaw !== existingPhoneRaw) {
+      const cleanPhone = normalizePhone11Server(incomingPhoneRaw);
       if (cleanPhone.length !== 11 || !cleanPhone.startsWith("09")) {
         return res.status(400).json({
           success: false,
@@ -2240,7 +2247,7 @@ app.patch("/api/consumers/:identifier", (req, res) => {
 
       const dupConsumer = syncedConsumers.find((c, cIdx) => {
         if (cIdx === idx) return false;
-        if (currentConsumer.accountNumber && c.accountNumber && c.accountNumber === currentConsumer.accountNumber) return false;
+        if (currentConsumer.accountNumber && c.accountNumber && c.accountNumber.toUpperCase() === currentConsumer.accountNumber.toUpperCase()) return false;
         if (currentConsumer.email && c.email && c.email.toLowerCase() === currentConsumer.email.toLowerCase()) return false;
         if (currentConsumer.linkedUserId && c.linkedUserId && c.linkedUserId === currentConsumer.linkedUserId) return false;
         return normalizePhone11Server(c.contactNumber) === cleanPhone;
@@ -2249,7 +2256,7 @@ app.patch("/api/consumers/:identifier", (req, res) => {
       const dupUser = syncedPortalUsers.find(u => {
         if (currentConsumer.linkedUserId && u.id === currentConsumer.linkedUserId) return false;
         if (currentConsumer.email && u.email && u.email.toLowerCase() === currentConsumer.email.toLowerCase()) return false;
-        if (currentConsumer.accountNumber && u.linkedAccountNumber && u.linkedAccountNumber === currentConsumer.accountNumber) return false;
+        if (currentConsumer.accountNumber && u.linkedAccountNumber && u.linkedAccountNumber.toUpperCase() === currentConsumer.accountNumber.toUpperCase()) return false;
         return normalizePhone11Server(u.contactNumber) === cleanPhone;
       });
 
@@ -2266,9 +2273,11 @@ app.patch("/api/consumers/:identifier", (req, res) => {
       updates.contactNumber = cleanPhone;
     }
 
+    const stampedProfileAt = updates.profileUpdatedAt || new Date().toISOString();
     syncedConsumers[idx] = {
       ...currentConsumer,
-      ...updates
+      ...updates,
+      profileUpdatedAt: stampedProfileAt,
     };
 
     const updatedConsumer = syncedConsumers[idx];
@@ -2278,15 +2287,31 @@ app.patch("/api/consumers/:identifier", (req, res) => {
       (updatedConsumer.linkedUserId && u.id === updatedConsumer.linkedUserId) ||
       (currentConsumer.email && u.email && u.email.toLowerCase() === currentConsumer.email.toLowerCase()) ||
       (updatedConsumer.email && u.email && u.email.toLowerCase() === updatedConsumer.email.toLowerCase()) ||
-      (updatedConsumer.accountNumber && isIssuedAccountNumberServer(updatedConsumer.accountNumber) && u.linkedAccountNumber === updatedConsumer.accountNumber)
+      (updatedConsumer.accountNumber && isIssuedAccountNumberServer(updatedConsumer.accountNumber) && u.linkedAccountNumber?.toUpperCase() === updatedConsumer.accountNumber.toUpperCase())
     );
     if (uIdx >= 0) {
       syncedPortalUsers[uIdx] = {
         ...syncedPortalUsers[uIdx],
         name: updatedConsumer.name || syncedPortalUsers[uIdx].name,
         email: updatedConsumer.email || syncedPortalUsers[uIdx].email,
-        contactNumber: updatedConsumer.contactNumber || syncedPortalUsers[uIdx].contactNumber
+        contactNumber: updatedConsumer.contactNumber !== undefined ? updatedConsumer.contactNumber : syncedPortalUsers[uIdx].contactNumber,
+        profileUpdatedAt: stampedProfileAt,
       };
+    }
+
+    // Propagate edited consumerName to billing records under this account
+    if (updatedConsumer.name && updatedConsumer.name !== currentConsumer.name && isIssuedAccountNumberServer(updatedConsumer.accountNumber)) {
+      const targetAccUpper = updatedConsumer.accountNumber.replace(/^#/, "").trim().toUpperCase();
+      let billingNameUpdated = false;
+      reconciledBillingRecords.forEach((rec, key) => {
+        if (String(rec.accountNumber || "").replace(/^#/, "").trim().toUpperCase() === targetAccUpper) {
+          reconciledBillingRecords.set(key, { ...rec, consumerName: updatedConsumer.name });
+          billingNameUpdated = true;
+        }
+      });
+      if (billingNameUpdated) {
+        saveBillingsSyncStore();
+      }
     }
 
     if (isValidatedConsumerForReader(updatedConsumer)) {
@@ -2297,12 +2322,12 @@ app.patch("/api/consumers/:identifier", (req, res) => {
 
     broadcast("CONSUMER_UPDATED", {
       consumer: updatedConsumer,
-      message: `Consumer ${identifier} details updated.`
+      message: `Consumer ${rawIdentifier} details updated.`
     });
 
     res.json({
       success: true,
-      message: `Consumer ${identifier} updated successfully.`,
+      message: `Consumer ${rawIdentifier} updated successfully.`,
       consumer: updatedConsumer
     });
   } catch (err) {
@@ -2680,27 +2705,74 @@ app.post("/api/consumers/reconcile", (req, res) => {
               ? ((existing.status as string) === "disconnection_notice" ? "Disconnection Notice" : existing.status)
               : "active";
 
-          // Deterministic status resolution by statusUpdatedAt timestamp (never let stale Disconnection Notice overwrite active)
+          // Deterministic status resolution by statusUpdatedAt timestamp (never let stale Disconnection Notice overwrite active,
+          // and never let stale 'active' overwrite Disconnection Notice when balance > 0.5 without approved extension)
           let resolvedStatus = incomingStatus;
           let resolvedStatusTs = Math.max(existingStatusTs, incomingStatusTs);
           let resolvedNoticeDate = ic.disconnectionNoticeDate ?? existing.disconnectionNoticeDate;
           let resolvedCutoffDate = ic.disconnectionCutoffDate ?? existing.disconnectionCutoffDate;
           let resolvedBlockReason = ic.blockReason ?? existing.blockReason;
 
+          const maxRecordedBal = Math.max(Number(existing.outstandingBalance ?? 0), Number(ic.outstandingBalance ?? 0));
+          const hasExtApproved =
+            (existing.extensionStatus === "approved" && existing.extensionGrantedUntil && new Date(existing.extensionGrantedUntil).getTime() >= new Date().setHours(0, 0, 0, 0)) ||
+            (ic.extensionStatus === "approved" && ic.extensionGrantedUntil && new Date(ic.extensionGrantedUntil).getTime() >= new Date().setHours(0, 0, 0, 0));
+
           if (existingStatus !== incomingStatus) {
             if (existingStatusTs > incomingStatusTs) {
-              resolvedStatus = existingStatus;
-              resolvedNoticeDate = existing.disconnectionNoticeDate;
-              resolvedCutoffDate = existing.disconnectionCutoffDate;
-              resolvedBlockReason = existing.blockReason;
+              if (
+                existingStatus === "active" &&
+                incomingStatus === "Disconnection Notice" &&
+                maxRecordedBal > 0.5 &&
+                Number(existing.outstandingBalance ?? maxRecordedBal) > 0.5 &&
+                !hasExtApproved
+              ) {
+                resolvedStatus = "Disconnection Notice";
+                resolvedNoticeDate = ic.disconnectionNoticeDate ?? existing.disconnectionNoticeDate;
+                resolvedCutoffDate = ic.disconnectionCutoffDate ?? existing.disconnectionCutoffDate;
+                resolvedBlockReason = ic.blockReason ?? existing.blockReason;
+              } else {
+                resolvedStatus = existingStatus;
+                resolvedNoticeDate = existing.disconnectionNoticeDate;
+                resolvedCutoffDate = existing.disconnectionCutoffDate;
+                resolvedBlockReason = existing.blockReason;
+              }
+            } else if (incomingStatusTs > existingStatusTs) {
+              if (
+                incomingStatus === "active" &&
+                existingStatus === "Disconnection Notice" &&
+                maxRecordedBal > 0.5 &&
+                Number(ic.outstandingBalance ?? maxRecordedBal) > 0.5 &&
+                !hasExtApproved
+              ) {
+                resolvedStatus = "Disconnection Notice";
+                resolvedNoticeDate = existing.disconnectionNoticeDate ?? ic.disconnectionNoticeDate;
+                resolvedCutoffDate = existing.disconnectionCutoffDate ?? ic.disconnectionCutoffDate;
+                resolvedBlockReason = existing.blockReason ?? ic.blockReason;
+              }
             } else if (incomingStatusTs === existingStatusTs) {
-              // Tie-breaker: if incoming is 'active' with 0 balance or existing is 'active' with 0 balance, prefer 'active'
               const effBal = Number(ic.outstandingBalance ?? existing.outstandingBalance ?? 0);
-              if (effBal <= 0.5 && (incomingStatus === "active" || existingStatus === "active")) {
+              if (
+                effBal <= 0.5 &&
+                maxRecordedBal <= 0.5 &&
+                (existing.unpaidCyclesCount || 0) === 0 &&
+                (ic.unpaidCyclesCount || 0) === 0 &&
+                (incomingStatus === "active" || existingStatus === "active")
+              ) {
                 resolvedStatus = "active";
                 resolvedNoticeDate = undefined;
                 resolvedCutoffDate = undefined;
                 resolvedBlockReason = undefined;
+              } else if (
+                incomingStatus !== "disconnected" &&
+                existingStatus !== "disconnected" &&
+                (incomingStatus === "Disconnection Notice" || existingStatus === "Disconnection Notice") &&
+                !hasExtApproved
+              ) {
+                resolvedStatus = "Disconnection Notice";
+                resolvedNoticeDate = existing.disconnectionNoticeDate ?? ic.disconnectionNoticeDate;
+                resolvedCutoffDate = existing.disconnectionCutoffDate ?? ic.disconnectionCutoffDate;
+                resolvedBlockReason = existing.blockReason ?? ic.blockReason;
               }
             }
           }
@@ -2711,15 +2783,31 @@ app.post("/api/consumers/reconcile", (req, res) => {
             resolvedBlockReason = undefined;
           }
 
+          const exProfTs = existing.profileUpdatedAt ? Date.parse(existing.profileUpdatedAt) || 0 : 0;
+          const icProfTs = ic.profileUpdatedAt ? Date.parse(ic.profileUpdatedAt) || 0 : 0;
+          const keepExistingProfile = exProfTs > icProfTs;
+          const profOwner = keepExistingProfile ? existing : ic;
+          const profFb = keepExistingProfile ? ic : existing;
+          const maxProfTs = Math.max(exProfTs, icProfTs);
+
           const merged: MobileConsumerSync = {
             ...existing,
             ...ic,
+            name: profOwner.name || profFb.name || existing.name,
+            address: profOwner.address || profFb.address || existing.address,
+            barangay: profOwner.barangay || profFb.barangay || existing.barangay,
+            barangayId: profOwner.barangayId || profFb.barangayId || existing.barangayId,
+            sitioZone: profOwner.sitioZone ?? profFb.sitioZone ?? existing.sitioZone,
+            contactNumber: profOwner.contactNumber ?? profFb.contactNumber ?? existing.contactNumber ?? "",
+            email: (profOwner.email || profFb.email || icEmail || existing.email || "").trim().toLowerCase(),
+            householdInfo: profOwner.householdInfo ?? profFb.householdInfo,
+            businessName: profOwner.businessName ?? profFb.businessName,
+            businessType: profOwner.businessType ?? profFb.businessType,
+            ...(maxProfTs > 0 ? { profileUpdatedAt: new Date(maxProfTs).toISOString() } : {}),
             accountNumber: icAcc,
             meterNumber: meterNum,
             previousReading: mergedPrevReading,
             lastReadingDate: ic.lastReadingDate || existing.lastReadingDate || new Date().toISOString().split("T")[0],
-            email: icEmail || existing.email || "",
-            contactNumber: ic.contactNumber || existing.contactNumber || "",
             linkedUserId: existing.linkedUserId || icUid,
             status: resolvedStatus as MobileConsumerSync["status"],
             statusUpdatedAt: resolvedStatusTs > 0 ? new Date(resolvedStatusTs).toISOString() : (ic.statusUpdatedAt || existing.statusUpdatedAt),
@@ -2906,7 +2994,28 @@ app.post("/api/consumers/resolve-account", async (req, res) => {
               (pc.linkedUserId && lc.linkedUserId === pc.linkedUserId)
             );
             if (pcIdx >= 0) {
-              syncedConsumers[pcIdx] = { ...syncedConsumers[pcIdx], ...pc };
+              const ex = syncedConsumers[pcIdx];
+              const exProfTs = ex.profileUpdatedAt ? Date.parse(ex.profileUpdatedAt) || 0 : 0;
+              const pcProfTs = pc.profileUpdatedAt ? Date.parse(pc.profileUpdatedAt) || 0 : 0;
+              const keepEx = exProfTs > pcProfTs;
+              const pSrc = keepEx ? ex : pc;
+              const pFb = keepEx ? pc : ex;
+              const maxPTs = Math.max(exProfTs, pcProfTs);
+              syncedConsumers[pcIdx] = {
+                ...ex,
+                ...pc,
+                name: pSrc.name || pFb.name,
+                address: pSrc.address || pFb.address,
+                barangay: pSrc.barangay || pFb.barangay,
+                barangayId: pSrc.barangayId || pFb.barangayId,
+                sitioZone: pSrc.sitioZone ?? pFb.sitioZone,
+                contactNumber: pSrc.contactNumber ?? pFb.contactNumber ?? "",
+                email: pSrc.email || pFb.email || "",
+                householdInfo: pSrc.householdInfo ?? pFb.householdInfo,
+                businessName: pSrc.businessName ?? pFb.businessName,
+                businessType: pSrc.businessType ?? pFb.businessType,
+                ...(maxPTs > 0 ? { profileUpdatedAt: new Date(maxPTs).toISOString() } : {}),
+              };
             } else {
               syncedConsumers.unshift(pc);
             }
@@ -8312,6 +8421,25 @@ async function syncWithSystemSitePeer(forceAll = false): Promise<void> {
               syncedConsumers[idx].previousReading = remotePrev;
               storeChanged = true;
             }
+            const rcProfTs = rc.profileUpdatedAt ? Date.parse(String(rc.profileUpdatedAt)) || 0 : 0;
+            const exProfTs = existing.profileUpdatedAt ? Date.parse(existing.profileUpdatedAt) || 0 : 0;
+            if (rcProfTs > exProfTs) {
+              syncedConsumers[idx] = {
+                ...syncedConsumers[idx],
+                name: rc.name || existing.name,
+                address: rc.address || existing.address,
+                barangay: rc.barangay || existing.barangay,
+                barangayId: rc.barangayId || existing.barangayId,
+                sitioZone: rc.sitioZone ?? existing.sitioZone,
+                contactNumber: rc.contactNumber ?? existing.contactNumber ?? "",
+                email: rc.email || existing.email || "",
+                householdInfo: rc.householdInfo ?? existing.householdInfo,
+                businessName: rc.businessName ?? existing.businessName,
+                businessType: rc.businessType ?? existing.businessType,
+                profileUpdatedAt: String(rc.profileUpdatedAt),
+              };
+              storeChanged = true;
+            }
           }
         }
       }
@@ -9016,6 +9144,7 @@ async function hydrateServerStateFromFirestore(): Promise<void> {
             isRegistered: fc.isRegistered ?? true,
             outstandingBalance: typeof fc.outstandingBalance === "number" ? fc.outstandingBalance : undefined,
             statusUpdatedAt: fc.statusUpdatedAt ? String(fc.statusUpdatedAt) : undefined,
+            profileUpdatedAt: fc.profileUpdatedAt ? String(fc.profileUpdatedAt) : undefined,
             disconnectionNoticeDate: fc.disconnectionNoticeDate ? String(fc.disconnectionNoticeDate) : undefined,
             disconnectionCutoffDate: fc.disconnectionCutoffDate ? String(fc.disconnectionCutoffDate) : undefined,
             blockReason: fc.blockReason ? String(fc.blockReason) : undefined,
@@ -9051,6 +9180,23 @@ async function hydrateServerStateFromFirestore(): Promise<void> {
             updatedThis = true;
           }
 
+          const fsProfMs = fc.profileUpdatedAt ? new Date(fc.profileUpdatedAt).getTime() || 0 : 0;
+          const localProfMs = existing.profileUpdatedAt ? new Date(existing.profileUpdatedAt).getTime() || 0 : 0;
+          if (fsProfMs > localProfMs) {
+            if (fc.name) next.name = String(fc.name);
+            if (fc.address) next.address = String(fc.address);
+            if (fc.barangay) next.barangay = String(fc.barangay);
+            if (fc.barangayId) next.barangayId = String(fc.barangayId);
+            if (fc.sitioZone !== undefined) next.sitioZone = String(fc.sitioZone);
+            if (fc.contactNumber !== undefined) next.contactNumber = String(fc.contactNumber);
+            if (fc.email) next.email = String(fc.email).trim().toLowerCase();
+            if (fc.householdInfo !== undefined) next.householdInfo = String(fc.householdInfo);
+            if (fc.businessName !== undefined) next.businessName = String(fc.businessName);
+            if (fc.businessType !== undefined) next.businessType = String(fc.businessType);
+            next.profileUpdatedAt = String(fc.profileUpdatedAt);
+            updatedThis = true;
+          }
+
           if (!next.email && fcEmail) {
             next.email = fcEmail;
             updatedThis = true;
@@ -9070,13 +9216,20 @@ async function hydrateServerStateFromFirestore(): Promise<void> {
 
           const fsUpdatedMs = fc.statusUpdatedAt ? new Date(fc.statusUpdatedAt).getTime() : 0;
           const localUpdatedMs = existing.statusUpdatedAt ? new Date(existing.statusUpdatedAt).getTime() : 0;
+          const fsNormStatus = fc.status === "disconnection_notice" ? "Disconnection Notice" : fc.status;
+          const shouldRejectActiveOverNotice =
+            fsNormStatus === "active" &&
+            existing.status === "Disconnection Notice" &&
+            Math.max(Number(existing.outstandingBalance ?? 0), Number(fc.outstandingBalance ?? 0)) > 0.5 &&
+            Number(fc.outstandingBalance ?? existing.outstandingBalance ?? 0) > 0.5;
           const shouldTakeFsStatus =
-            Boolean(fc.status) &&
+            Boolean(fsNormStatus) &&
+            !shouldRejectActiveOverNotice &&
             (fsUpdatedMs > localUpdatedMs ||
-              (fc.status === "Disconnection Notice" && existing.status === "active" && localUpdatedMs === 0));
+              (fsNormStatus === "Disconnection Notice" && existing.status === "active" && localUpdatedMs === 0));
 
-          if (shouldTakeFsStatus && fc.status !== existing.status) {
-            next.status = fc.status as MobileConsumerSync["status"];
+          if (shouldTakeFsStatus && fsNormStatus !== existing.status) {
+            next.status = fsNormStatus as MobileConsumerSync["status"];
             if (fc.statusUpdatedAt) next.statusUpdatedAt = String(fc.statusUpdatedAt);
             if (fc.disconnectionNoticeDate) next.disconnectionNoticeDate = String(fc.disconnectionNoticeDate);
             if (fc.disconnectionCutoffDate) next.disconnectionCutoffDate = String(fc.disconnectionCutoffDate);

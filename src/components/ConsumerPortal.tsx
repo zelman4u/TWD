@@ -415,6 +415,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
   const [editEmail, setEditEmail] = useState('');
   const [editAddress, setEditAddress] = useState('');
   const [editSitioZone, setEditSitioZone] = useState('');
+  const [editBarangay, setEditBarangay] = useState('');
   const [editHouseholdInfo, setEditHouseholdInfo] = useState('');
   const [editBusinessName, setEditBusinessName] = useState('');
   const [editBusinessType, setEditBusinessType] = useState('');
@@ -425,11 +426,14 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
   const [showPasswordNew, setShowPasswordNew] = useState(false);
   const [showPasswordConfirm, setShowPasswordConfirm] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ type: 'success' | 'err'; msg: string } | null>(null);
+  const [profileSavedNotice, setProfileSavedNotice] = useState<string | null>(null);
   const [phoneValidationError, setPhoneValidationError] = useState<string | null>(null);
   const [passwordError, setPasswordError] = useState<string | null>(null);
   const [isSavingProfile, setIsSavingProfile] = useState(false);
   const [isUpdatingPassword, setIsUpdatingPassword] = useState(false);
   const [isDownloadingUsagePdf, setIsDownloadingUsagePdf] = useState(false);
+  const isProfileFormDirtyRef = useRef(false);
+  const lastProfileFormSeedRef = useRef('');
 
   // My Bills, My Usage & Notifications Smart Search + Filter State
   const [consumerBillingSection, setConsumerBillingSection] = useState<'billed' | 'history'>('billed');
@@ -1072,16 +1076,70 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
     const isRemoteActiveWithZeroBal =
       remoteNormStatus === 'active' &&
       Number(issuedConsumer.outstandingBalance ?? existingConsumer?.outstandingBalance ?? 0) <= 0.5;
-    const resolvedStatus: Consumer['status'] =
+    let resolvedStatus: Consumer['status'] =
       localStatusTs > remoteStatusTs && !isRemoteActiveWithZeroBal
         ? localNormStatus
         : remoteNormStatus;
+
+    // Protect Disconnection Notice against stale 'active' overwrites when canonical bills still exceed 2-month grace period
+    const mergedForCheck = { ...(existingConsumer || {}), ...issuedConsumer, accountNumber: accNum };
+    const localAccVerifiedReads = mockDb.getReadings().filter(
+      (r) =>
+        r &&
+        r.status === 'verified' &&
+        String(r.accountNumber || '').replace(/^#/, '').trim().toUpperCase() === accNum
+    );
+    const localDelinqCheck =
+      localAccVerifiedReads.length > 0
+        ? evaluateCanonicalAccountDelinquency(localAccVerifiedReads, mergedForCheck, mergedForCheck.consumerType || 'Residential')
+        : null;
+    const extApprovedUntil = mergedForCheck.extensionGrantedUntil;
+    const extActiveCheck = Boolean(
+      mergedForCheck.extensionStatus === 'approved' &&
+        extApprovedUntil &&
+        new Date(extApprovedUntil).getTime() >= new Date().setHours(0, 0, 0, 0)
+    );
+    if (
+      resolvedStatus !== 'disconnected' &&
+      localDelinqCheck &&
+      localDelinqCheck.outstandingBalance > 0.5 &&
+      localDelinqCheck.isGracePeriodNoticeEligible &&
+      !extActiveCheck
+    ) {
+      resolvedStatus = 'Disconnection Notice';
+    } else if (
+      resolvedStatus === 'active' &&
+      (localNormStatus === 'Disconnection Notice' || remoteNormStatus === 'Disconnection Notice') &&
+      Math.max(Number(existingConsumer?.outstandingBalance ?? 0), Number(issuedConsumer.outstandingBalance ?? 0)) > 0.5 &&
+      !extActiveCheck &&
+      (!localDelinqCheck || localDelinqCheck.isGracePeriodNoticeEligible)
+    ) {
+      resolvedStatus = 'Disconnection Notice';
+    }
+
+    const localProfTs = existingConsumer?.profileUpdatedAt ? Date.parse(existingConsumer.profileUpdatedAt) || 0 : 0;
+    const remoteProfTs = issuedConsumer.profileUpdatedAt ? Date.parse(issuedConsumer.profileUpdatedAt) || 0 : 0;
+    const keepLocalProfile = localProfTs > remoteProfTs && Boolean(existingConsumer);
+    const profileSource = keepLocalProfile ? existingConsumer! : issuedConsumer;
+    const profileFallback = keepLocalProfile ? issuedConsumer : existingConsumer;
+    const maxProfTs = Math.max(localProfTs, remoteProfTs);
 
     const normalizedConsumer: Consumer = {
       ...consumerRecordRef.current,
       ...issuedConsumer,
       accountNumber: accNum,
       meterNumber: meterNum,
+      name: profileSource.name || profileFallback?.name || '',
+      address: profileSource.address || profileFallback?.address || '',
+      barangay: profileSource.barangay || profileFallback?.barangay,
+      barangayId: profileSource.barangayId || profileFallback?.barangayId,
+      sitioZone: profileSource.sitioZone ?? profileFallback?.sitioZone,
+      contactNumber: profileSource.contactNumber ?? profileFallback?.contactNumber ?? '',
+      email: profileSource.email || profileFallback?.email || '',
+      householdInfo: profileSource.householdInfo ?? profileFallback?.householdInfo,
+      businessName: profileSource.businessName ?? profileFallback?.businessName,
+      businessType: profileSource.businessType ?? profileFallback?.businessType,
+      ...(maxProfTs > 0 ? { profileUpdatedAt: new Date(maxProfTs).toISOString() } : {}),
       status: resolvedStatus,
       ...(resolvedStatus === 'active'
         ? {
@@ -1287,10 +1345,10 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
       mockDb.reconcileIssuedAccounts();
 
       const resolvePayload = {
-        email: currentUser.email || consumerRecordRef.current?.email,
+        email: consumerRecordRef.current?.email || currentUser.email,
         userId: currentUser.id || consumerRecordRef.current?.linkedUserId,
         accountNumber: consumerRecordRef.current?.accountNumber || sessionBefore?.linkedAccountNumber || currentUser.linkedAccountNumber,
-        name: currentUser.name || consumerRecordRef.current?.name,
+        name: consumerRecordRef.current?.name || currentUser.name,
         contactNumber: consumerRecordRef.current?.contactNumber
       };
 
@@ -1346,11 +1404,63 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                   remoteStatus === 'active' &&
                   Number(matchedRemote.outstandingBalance ?? localRec?.outstandingBalance ?? 0) <= 0.5;
                 const useLocalStatus = localTs > remoteTs && !remoteZeroActive;
-                const chosenStatus = useLocalStatus ? localStatus : remoteStatus;
+                let chosenStatus = useLocalStatus ? localStatus : remoteStatus;
+
+                const mergedForCheck = { ...localRec, ...matchedRemote, accountNumber: remoteAccUpper };
+                const accVerifiedReads = mockDb.getReadings().filter(
+                  (r) =>
+                    r &&
+                    r.status === 'verified' &&
+                    String(r.accountNumber || '').replace(/^#/, '').trim().toUpperCase() === remoteAccUpper
+                );
+                const delinqCheck =
+                  accVerifiedReads.length > 0
+                    ? evaluateCanonicalAccountDelinquency(accVerifiedReads, mergedForCheck, mergedForCheck.consumerType || 'Residential')
+                    : null;
+                const extActiveCheck = Boolean(
+                  mergedForCheck.extensionStatus === 'approved' &&
+                    mergedForCheck.extensionGrantedUntil &&
+                    new Date(mergedForCheck.extensionGrantedUntil).getTime() >= new Date().setHours(0, 0, 0, 0)
+                );
+                if (
+                  chosenStatus !== 'disconnected' &&
+                  delinqCheck &&
+                  delinqCheck.outstandingBalance > 0.5 &&
+                  delinqCheck.isGracePeriodNoticeEligible &&
+                  !extActiveCheck
+                ) {
+                  chosenStatus = 'Disconnection Notice';
+                } else if (
+                  chosenStatus === 'active' &&
+                  (localStatus === 'Disconnection Notice' || remoteStatus === 'Disconnection Notice') &&
+                  Math.max(Number(localRec?.outstandingBalance ?? 0), Number(matchedRemote.outstandingBalance ?? 0)) > 0.5 &&
+                  !extActiveCheck &&
+                  (!delinqCheck || delinqCheck.isGracePeriodNoticeEligible)
+                ) {
+                  chosenStatus = 'Disconnection Notice';
+                }
+
+                const localProfTs = localRec?.profileUpdatedAt ? Date.parse(localRec.profileUpdatedAt) || 0 : 0;
+                const remoteProfTs = matchedRemote.profileUpdatedAt ? Date.parse(matchedRemote.profileUpdatedAt) || 0 : 0;
+                const keepLocalProf = localProfTs > remoteProfTs;
+                const profSrc = keepLocalProf ? localRec : matchedRemote;
+                const profFb = keepLocalProf ? matchedRemote : localRec;
+                const maxProfTs = Math.max(localProfTs, remoteProfTs);
 
                 targetConsumer = {
                   ...localRec,
                   ...matchedRemote,
+                  name: profSrc.name || profFb.name,
+                  address: profSrc.address || profFb.address,
+                  barangay: profSrc.barangay || profFb.barangay,
+                  barangayId: profSrc.barangayId || profFb.barangayId,
+                  sitioZone: profSrc.sitioZone ?? profFb.sitioZone,
+                  contactNumber: profSrc.contactNumber ?? profFb.contactNumber ?? '',
+                  email: profSrc.email || profFb.email || '',
+                  householdInfo: profSrc.householdInfo ?? profFb.householdInfo,
+                  businessName: profSrc.businessName ?? profFb.businessName,
+                  businessType: profSrc.businessType ?? profFb.businessType,
+                  ...(maxProfTs > 0 ? { profileUpdatedAt: new Date(maxProfTs).toISOString() } : {}),
                   status: chosenStatus,
                   statusUpdatedAt:
                     Math.max(localTs, remoteTs) > 0
@@ -1579,7 +1689,9 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
           const normalizedRecord: Consumer =
             isPendingConsumerStatus(record.status)
               ? { ...record, status: 'active' }
-              : record;
+              : (record.status as string) === 'disconnection_notice'
+                ? { ...record, status: 'Disconnection Notice' }
+                : record;
           record = normalizedRecord;
 
           const normalizedAccUpper = record.accountNumber.trim().toUpperCase();
@@ -1941,6 +2053,22 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
             apiClient.reconcileConsumers([restoredRec]).catch(() => {});
             pushIssuedConsumerToFirestore(restoredRec, undefined, undefined, false).catch(() => {});
           }
+        }
+
+        if (
+          has2MonthsOverdue &&
+          canonicalDelinquency.outstandingBalance > 0.5 &&
+          !isExtensionActive &&
+          record.status !== 'disconnected' &&
+          record.status !== 'Disconnection Notice'
+        ) {
+          record = {
+            ...record,
+            status: 'Disconnection Notice',
+            statusUpdatedAt: record.statusUpdatedAt || new Date().toISOString(),
+            unpaidCyclesCount: canonicalDelinquency.overdueBills.length,
+          };
+          shouldCommitRecordAtEnd = true;
         }
 
         if (shouldCommitRecordAtEnd && JSON.stringify(consumerRecordRef.current) !== JSON.stringify(record)) {
@@ -2789,17 +2917,40 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
     };
   }, [currentUser?.id, currentUser?.email]);
 
-  // Populate profile edit fields when record is loaded or updated by admin
+  // Populate profile edit fields when record is loaded or switched (never clobber active unsaved edits)
   useEffect(() => {
-    if (consumerRecord) {
-      setEditName(consumerRecord.name);
+    if (!consumerRecord) return;
+    const accKey = (consumerRecord.accountNumber || consumerRecord.id || '').trim().toUpperCase();
+    const prevSeedAcc = lastProfileFormSeedRef.current.split('|')[0] || '';
+    if (prevSeedAcc && prevSeedAcc !== accKey) {
+      isProfileFormDirtyRef.current = false;
+    }
+    const profileSig = [
+      accKey,
+      consumerRecord.profileUpdatedAt || '',
+      consumerRecord.name || '',
+      consumerRecord.contactNumber || '',
+      consumerRecord.email || '',
+      consumerRecord.address || '',
+      consumerRecord.sitioZone || '',
+      consumerRecord.barangay || '',
+      consumerRecord.householdInfo || '',
+      consumerRecord.businessName || '',
+      consumerRecord.businessType || '',
+    ].join('|');
+
+    if (!isProfileFormDirtyRef.current && lastProfileFormSeedRef.current !== profileSig) {
+      lastProfileFormSeedRef.current = profileSig;
+      setEditName(consumerRecord.name || '');
       setEditContact(consumerRecord.contactNumber || '');
       setEditEmail(consumerRecord.email || '');
       setEditAddress(consumerRecord.address || '');
       setEditSitioZone(consumerRecord.sitioZone || '');
+      setEditBarangay(consumerRecord.barangay || '');
       setEditHouseholdInfo(consumerRecord.householdInfo || '');
       setEditBusinessName(consumerRecord.businessName || '');
       setEditBusinessType(consumerRecord.businessType || '');
+      setPhoneValidationError(null);
     }
   }, [consumerRecord]);
 
@@ -2873,12 +3024,28 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
     }, 0) * 100
   ) / 100;
 
-  // Guard Disconnection Notice display strictly against zero-balance or non-overdue accounts
+  // Guard Disconnection Notice display strictly against zero-balance or active extensions,
+  // while keeping header status badge in lockstep with canonical delinquent billing cycles
+  const isConsumerExtensionActive = Boolean(
+    consumerRecord?.extensionGrantedUntil &&
+      new Date(consumerRecord.extensionGrantedUntil).getTime() >= new Date().setHours(0, 0, 0, 0) &&
+      consumerRecord.extensionStatus === 'approved'
+  );
+  const isNoticeDerivedFromBills = Boolean(
+    consumerRecord &&
+      consumerRecord.status !== 'disconnected' &&
+      !isConsumerExtensionActive &&
+      outstandingSum > 0.5 &&
+      delinquencySummary.isGracePeriodNoticeEligible
+  );
   const hasActiveDisconnectionNotice = Boolean(
     consumerRecord &&
-      (consumerRecord.status === 'Disconnection Notice' || (consumerRecord.status as string) === 'disconnection_notice') &&
-      ((outstandingSum > 0.5 && (delinquencySummary.isGracePeriodNoticeEligible || overdueBills.length > 0)) ||
-        (!hasCompletedFirstRemoteBillSyncRef.current && Number(consumerRecord.outstandingBalance || 0) > 0.5))
+      consumerRecord.status !== 'disconnected' &&
+      !isConsumerExtensionActive &&
+      (isNoticeDerivedFromBills ||
+        ((consumerRecord.status === 'Disconnection Notice' || (consumerRecord.status as string) === 'disconnection_notice') &&
+          ((outstandingSum > 0.5 && overdueBills.length > 0) ||
+            (!hasCompletedFirstRemoteBillSyncRef.current && Number(consumerRecord.outstandingBalance || 0) > 0.5))))
   );
 
   // Trend vs Previous Month & Problem / Leak Detection
@@ -3230,8 +3397,20 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
   };
 
   // Validate 11-digit PH mobile number & check duplicates across all consumers, portal users, and field readers
-  const validatePhoneInput = (rawPhone: string): { valid: boolean; normalized: string; error: string | null } => {
+  const validatePhoneInput = (
+    rawPhone: string,
+    allowUnchangedOrEmpty = false
+  ): { valid: boolean; normalized: string; error: string | null } => {
     const trimmed = (rawPhone || '').trim();
+    const existingTrimmed = String(consumerRecord?.contactNumber || '').trim();
+    if (allowUnchangedOrEmpty) {
+      if (!trimmed) {
+        return { valid: true, normalized: '', error: null };
+      }
+      if (existingTrimmed && trimmed === existingTrimmed) {
+        return { valid: true, normalized: trimmed, error: null };
+      }
+    }
     if (!trimmed) {
       return { valid: false, normalized: '', error: 'Mobile phone number is required.' };
     }
@@ -3310,16 +3489,36 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
     return { valid: true, normalized, error: null };
   };
 
-  // Profile Update Handler (with strict duplicate phone validation + Firestore & Backend persistence)
+  // Profile Update Handler (saves Name, Place/Address/Barangay/Sitio, and Contact across local, backend & Firestore)
   const handleUpdateProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!consumerRecord || isSavingProfile) return;
 
-    const newName = editName.trim() || consumerRecord.name;
-    const newEmail = (editEmail.trim() || consumerRecord.email || '').toLowerCase();
+    const newName = editName.trim();
+    const newAddress = editAddress.trim();
+    if (!newName) {
+      const msg = 'Full Legal Name cannot be empty.';
+      setStatusMsg({ type: 'err', msg });
+      toast.error('Name Required', msg);
+      return;
+    }
+    if (!newAddress) {
+      const msg = 'Service Address / Place cannot be empty.';
+      setStatusMsg({ type: 'err', msg });
+      toast.error('Address Required', msg);
+      return;
+    }
 
-    // 1. Validate Phone Number & Reject Duplicates
-    const phoneCheck = validatePhoneInput(editContact);
+    const newEmail = (editEmail.trim() || consumerRecord.email || '').toLowerCase();
+    const newBarangay = editBarangay.trim() || consumerRecord.barangay || 'Poblacion';
+    const matchedBrg = mockDb.getBarangays().find(
+      (b) => b.name.trim().toLowerCase() === newBarangay.toLowerCase()
+    );
+    const newBarangayId = matchedBrg?.id || consumerRecord.barangayId || 'BRG-01';
+    const newSitioZone = editSitioZone.trim();
+
+    // 1. Validate Phone Number only if modified to a new value (never block Name/Place edits on legacy/empty phone)
+    const phoneCheck = validatePhoneInput(editContact, true);
     if (!phoneCheck.valid) {
       setPhoneValidationError(phoneCheck.error);
       setStatusMsg({ type: 'err', msg: phoneCheck.error || 'Invalid or duplicate phone number.' });
@@ -3353,16 +3552,21 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
     }
 
     setIsSavingProfile(true);
+    setProfileSavedNotice(null);
     try {
+      const profileUpdatedAt = new Date().toISOString();
       const updatedFields: Partial<Consumer> = {
         name: newName,
         contactNumber: normalizedPhone,
         email: newEmail,
-        address: editAddress.trim() || consumerRecord.address,
-        sitioZone: editSitioZone.trim() || consumerRecord.sitioZone,
-        householdInfo: editHouseholdInfo.trim() || consumerRecord.householdInfo,
-        businessName: editBusinessName.trim() || consumerRecord.businessName,
-        businessType: editBusinessType.trim() || consumerRecord.businessType,
+        address: newAddress,
+        barangay: newBarangay,
+        barangayId: newBarangayId,
+        sitioZone: newSitioZone,
+        householdInfo: editHouseholdInfo.trim(),
+        businessName: editBusinessName.trim(),
+        businessType: editBusinessType.trim(),
+        profileUpdatedAt,
       };
 
       // 3. Validate & Persist on Backend Server first (checks global cross-device phone duplicates)
@@ -3372,6 +3576,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
         currentUser.id ||
         consumerRecord.email ||
         newEmail;
+      let updatedConsumerObj: Consumer = { ...consumerRecord, ...updatedFields };
       if (identifier) {
         const res = await safeBackendFetch(`/api/consumers/${encodeURIComponent(identifier)}`, {
           method: 'PATCH',
@@ -3381,22 +3586,35 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
             linkedUserId: currentUser.id || consumerRecord.linkedUserId,
           }),
         });
-        if (res && !res.ok && (res.status === 409 || res.status === 400)) {
-          let serverErr = 'Phone number is already taken by another registered account.';
+        if (res && res.status === 404) {
+          await safeBackendFetch('/api/consumers/reconcile', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-portal': 'consumer' },
+            body: JSON.stringify({ consumers: [updatedConsumerObj] }),
+          });
+        } else if (res && !res.ok) {
+          let serverErr = 'Could not save profile changes to server.';
           try {
             const payload = await res.json();
-            if (payload?.error) serverErr = payload.error;
+            if (payload?.message || payload?.error) serverErr = payload.message || payload.error;
           } catch {}
-          setPhoneValidationError(serverErr);
+          if (res.status === 409 || res.status === 400) {
+            setPhoneValidationError(serverErr);
+          }
           setStatusMsg({ type: 'err', msg: serverErr });
           toast.error('Update Rejected', serverErr);
-          setIsSavingProfile(false);
           return;
+        } else if (res && res.ok) {
+          try {
+            const payload = await res.json();
+            if (payload?.consumer) {
+              updatedConsumerObj = { ...updatedConsumerObj, ...payload.consumer, ...updatedFields };
+            }
+          } catch {}
         }
       }
 
-      // 4. Update Consumer Record in local store & Firestore
-      let updatedConsumerObj: Consumer = { ...consumerRecord, ...updatedFields };
+      // 4. Update Consumer Record in local store & ALL matching Firestore consumer docs
       const allConsumers = mockDb.getConsumers();
       let consumerMatched = false;
       const updatedConsumers = allConsumers.map((c) => {
@@ -3406,7 +3624,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
           (prevEmail && c.email && c.email.trim().toLowerCase() === prevEmail);
         if (isTarget) {
           consumerMatched = true;
-          updatedConsumerObj = { ...c, ...updatedFields };
+          updatedConsumerObj = { ...c, ...updatedConsumerObj, ...updatedFields };
           return updatedConsumerObj;
         }
         return c;
@@ -3414,19 +3632,43 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
       if (!consumerMatched) {
         updatedConsumers.unshift(updatedConsumerObj);
       }
+      isProfileFormDirtyRef.current = false;
+      lastProfileFormSeedRef.current = [
+        (updatedConsumerObj.accountNumber || updatedConsumerObj.id || '').trim().toUpperCase(),
+        profileUpdatedAt,
+        updatedConsumerObj.name || '',
+        updatedConsumerObj.contactNumber || '',
+        updatedConsumerObj.email || '',
+        updatedConsumerObj.address || '',
+        updatedConsumerObj.sitioZone || '',
+        updatedConsumerObj.barangay || '',
+        updatedConsumerObj.householdInfo || '',
+        updatedConsumerObj.businessName || '',
+        updatedConsumerObj.businessType || '',
+      ].join('|');
+
       mockDb.saveConsumers(updatedConsumers);
+      setEditName(newName);
       setEditContact(normalizedPhone);
+      setEditEmail(newEmail);
+      setEditAddress(newAddress);
+      setEditSitioZone(newSitioZone);
+      setEditBarangay(newBarangay);
       setConsumerRecord(updatedConsumerObj);
       consumerRecordRef.current = updatedConsumerObj;
 
-      const consumerDocId =
-        updatedConsumerObj.accountNumber ||
-        updatedConsumerObj.linkedUserId ||
-        currentUser.id ||
-        updatedConsumerObj.email;
-      if (consumerDocId) {
-        syncDocToFirestore(COLLECTIONS.CONSUMERS, consumerDocId, updatedConsumerObj, true);
+      const consumerDocIds = new Set<string>();
+      if (updatedConsumerObj.accountNumber) consumerDocIds.add(updatedConsumerObj.accountNumber);
+      if (updatedConsumerObj.linkedUserId) consumerDocIds.add(updatedConsumerObj.linkedUserId);
+      if (currentUser.id) consumerDocIds.add(currentUser.id);
+      if (updatedConsumerObj.id) consumerDocIds.add(updatedConsumerObj.id);
+      if (newEmail) consumerDocIds.add(`email_${newEmail.replace(/[^a-zA-Z0-9_-]/g, '_')}`.slice(0, 120));
+      if (prevEmail && prevEmail !== newEmail) {
+        consumerDocIds.add(`email_${prevEmail.replace(/[^a-zA-Z0-9_-]/g, '_')}`.slice(0, 120));
       }
+      consumerDocIds.forEach((docId) => {
+        syncDocToFirestore(COLLECTIONS.CONSUMERS, docId, updatedConsumerObj, true).catch(() => {});
+      });
 
       // 5. Synchronize matching Portal User record & Firestore
       let syncedUserObj: UserType | null = null;
@@ -3436,7 +3678,13 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
           (myAccount && (u.linkedAccountNumber || '').trim().toUpperCase() === myAccount) ||
           (prevEmail && u.email && u.email.trim().toLowerCase() === prevEmail);
         if (isMe) {
-          const nextU: UserType = { ...u, name: newName, email: newEmail, contactNumber: normalizedPhone };
+          const nextU: UserType = {
+            ...u,
+            name: newName,
+            email: newEmail,
+            contactNumber: normalizedPhone,
+            profileUpdatedAt,
+          };
           syncedUserObj = nextU;
           return nextU;
         }
@@ -3446,7 +3694,15 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
 
       if (syncedUserObj) {
         const uObj = syncedUserObj as UserType;
-        syncDocToFirestore(COLLECTIONS.USERS, uObj.id || uObj.email || currentUser.id, uObj, true);
+        const userDocIds = new Set<string>();
+        if (uObj.id) userDocIds.add(uObj.id);
+        if (uObj.email) userDocIds.add(`email_${uObj.email.trim().toLowerCase().replace(/[^a-zA-Z0-9_-]/g, '_')}`.slice(0, 120));
+        if (prevEmail && prevEmail !== newEmail) {
+          userDocIds.add(`email_${prevEmail.replace(/[^a-zA-Z0-9_-]/g, '_')}`.slice(0, 120));
+        }
+        userDocIds.forEach((uDocId) => {
+          syncDocToFirestore(COLLECTIONS.USERS, uDocId, uObj, true).catch(() => {});
+        });
       }
 
       // 6. Synchronize meter readings under this account if issued
@@ -3466,6 +3722,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
         name: newName,
         email: newEmail,
         contactNumber: normalizedPhone,
+        profileUpdatedAt,
       };
       mockDb.setCurrentUser(updatedCurrentUser);
 
@@ -3474,13 +3731,17 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
         newName,
         'consumer',
         'Update Profile Information',
-        `Updated personal and contact details (${normalizedPhone}) for consumer account #${consumerRecord.accountNumber || 'PENDING'}.`
+        `Updated name (${newName}), place (${newAddress}, Brgy. ${newBarangay}), and contact details for consumer account #${consumerRecord.accountNumber || 'PENDING'}.`
       );
 
-      setStatusMsg({ type: 'success', msg: 'Profile and contact information saved successfully!' });
-      toast.success('Profile Saved', 'Your personal details and verified mobile number have been updated.');
+      setStatusMsg({ type: 'success', msg: 'Your name, place, and contact details have been saved!' });
+      setProfileSavedNotice('Changes saved and synced across your account.');
+      toast.success('Profile Saved', 'Your name, address, and contact details have been updated.');
       loadConsumerInfo(true);
-      setTimeout(() => setStatusMsg(null), 4500);
+      setTimeout(() => {
+        setStatusMsg(null);
+        setProfileSavedNotice(null);
+      }, 4500);
     } finally {
       setIsSavingProfile(false);
     }
@@ -7778,7 +8039,10 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                       type="text"
                       required
                       value={editName}
-                      onChange={(e) => setEditName(e.target.value)}
+                      onChange={(e) => {
+                        isProfileFormDirtyRef.current = true;
+                        setEditName(e.target.value);
+                      }}
                       className="w-full bg-slate-950 border border-slate-700 focus:border-blue-500 focus:outline-none rounded-xl py-2.5 px-3.5 text-xs text-white font-semibold"
                     />
                   </div>
@@ -7790,18 +8054,20 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                       </label>
                       <input
                         type="tel"
-                        required
                         maxLength={13}
                         placeholder="09171234567"
                         value={editContact}
                         onChange={(e) => {
+                          isProfileFormDirtyRef.current = true;
                           const val = e.target.value;
                           setEditContact(val);
-                          if (val.trim()) {
-                            const check = validatePhoneInput(val);
-                            setPhoneValidationError(check.error);
+                          const trimmed = val.trim();
+                          const existingPhone = String(consumerRecord?.contactNumber || '').trim();
+                          if (!trimmed || (existingPhone && trimmed === existingPhone)) {
+                            setPhoneValidationError(null);
                           } else {
-                            setPhoneValidationError('Mobile phone number is required.');
+                            const check = validatePhoneInput(val, true);
+                            setPhoneValidationError(check.error);
                           }
                         }}
                         className={`w-full bg-slate-950 border rounded-xl py-2.5 px-3.5 text-xs text-white font-mono tabular-nums font-bold focus:outline-none ${
@@ -7817,7 +8083,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                         </p>
                       ) : (
                         <p className="mt-1 text-[11px] text-slate-500">
-                          Must be a unique PH mobile number (e.g. 0917XXXXXXX).
+                          Must be a unique 11-digit PH mobile number (e.g. 0917XXXXXXX) when updating phone.
                         </p>
                       )}
                     </div>
@@ -7829,7 +8095,10 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                         type="email"
                         required
                         value={editEmail}
-                        onChange={(e) => setEditEmail(e.target.value)}
+                        onChange={(e) => {
+                          isProfileFormDirtyRef.current = true;
+                          setEditEmail(e.target.value);
+                        }}
                         className="w-full bg-slate-950 border border-slate-700 focus:border-blue-500 focus:outline-none rounded-xl py-2.5 px-3.5 text-xs text-white font-mono"
                       />
                     </div>
@@ -7843,23 +8112,59 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                       <input
                         type="text"
                         value={editSitioZone}
-                        onChange={(e) => setEditSitioZone(e.target.value)}
+                        onChange={(e) => {
+                          isProfileFormDirtyRef.current = true;
+                          setEditSitioZone(e.target.value);
+                        }}
                         placeholder="e.g. Zone 2, Sitio Sto. Nino"
                         className="w-full bg-slate-950 border border-slate-700 focus:border-blue-500 focus:outline-none rounded-xl py-2.5 px-3.5 text-xs text-white placeholder:text-slate-600"
                       />
                     </div>
                     <div>
                       <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                        Full Service Address
+                        Barangay (Place)
                       </label>
-                      <input
-                        type="text"
-                        required
-                        value={editAddress}
-                        onChange={(e) => setEditAddress(e.target.value)}
+                      <select
+                        value={editBarangay}
+                        onChange={(e) => {
+                          isProfileFormDirtyRef.current = true;
+                          setEditBarangay(e.target.value);
+                        }}
                         className="w-full bg-slate-950 border border-slate-700 focus:border-blue-500 focus:outline-none rounded-xl py-2.5 px-3.5 text-xs text-white"
-                      />
+                      >
+                        {(() => {
+                          const list = mockDb.getBarangays();
+                          const names = Array.from(
+                            new Set([
+                              ...list.map((b) => b.name),
+                              ...(editBarangay ? [editBarangay] : []),
+                              ...(consumerRecord.barangay ? [consumerRecord.barangay] : []),
+                            ])
+                          ).filter(Boolean);
+                          return names.map((name) => (
+                            <option key={name} value={name}>
+                              {name}
+                            </option>
+                          ));
+                        })()}
+                      </select>
                     </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                      Full Service Address / Street
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={editAddress}
+                      onChange={(e) => {
+                        isProfileFormDirtyRef.current = true;
+                        setEditAddress(e.target.value);
+                      }}
+                      className="w-full bg-slate-950 border border-slate-700 focus:border-blue-500 focus:outline-none rounded-xl py-2.5 px-3.5 text-xs text-white"
+                    />
                   </div>
 
                   {consumerRecord.consumerType === 'Commercial' ? (
@@ -7871,7 +8176,10 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                         <input
                           type="text"
                           value={editBusinessName}
-                          onChange={(e) => setEditBusinessName(e.target.value)}
+                          onChange={(e) => {
+                            isProfileFormDirtyRef.current = true;
+                            setEditBusinessName(e.target.value);
+                          }}
                           className="w-full bg-slate-950 border border-slate-700 focus:border-blue-500 focus:outline-none rounded-xl py-2.5 px-3.5 text-xs text-white"
                         />
                       </div>
@@ -7882,7 +8190,10 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                         <input
                           type="text"
                           value={editBusinessType}
-                          onChange={(e) => setEditBusinessType(e.target.value)}
+                          onChange={(e) => {
+                            isProfileFormDirtyRef.current = true;
+                            setEditBusinessType(e.target.value);
+                          }}
                           className="w-full bg-slate-950 border border-slate-700 focus:border-blue-500 focus:outline-none rounded-xl py-2.5 px-3.5 text-xs text-white"
                         />
                       </div>
@@ -7895,14 +8206,17 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                       <input
                         type="text"
                         value={editHouseholdInfo}
-                        onChange={(e) => setEditHouseholdInfo(e.target.value)}
+                        onChange={(e) => {
+                          isProfileFormDirtyRef.current = true;
+                          setEditHouseholdInfo(e.target.value);
+                        }}
                         placeholder="e.g. 4 family members"
                         className="w-full bg-slate-950 border border-slate-700 focus:border-blue-500 focus:outline-none rounded-xl py-2.5 px-3.5 text-xs text-white placeholder:text-slate-600"
                       />
                     </div>
                   )}
 
-                  <div className="pt-2">
+                  <div className="pt-2 flex flex-wrap items-center gap-3">
                     <button
                       type="submit"
                       disabled={isSavingProfile || Boolean(phoneValidationError)}
@@ -7921,6 +8235,12 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                         <span>Save Profile Changes</span>
                       )}
                     </button>
+                    {profileSavedNotice && (
+                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-400">
+                        <CheckCircle2 className="h-4 w-4 shrink-0" />
+                        <span>{profileSavedNotice}</span>
+                      </span>
+                    )}
                   </div>
 
                 </form>
@@ -7946,7 +8266,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                     </div>
                     <div className="py-2.5 flex justify-between">
                       <span className="text-slate-400">Assigned Barangay:</span>
-                      <span className="font-bold text-white">{consumerRecord.barangay || 'Poblacion East'}</span>
+                      <span className="font-bold text-white">{consumerRecord.barangay || 'Poblacion'}</span>
                     </div>
                     <div className="py-2.5 flex justify-between">
                       <span className="text-slate-400">Classification:</span>
@@ -7954,8 +8274,18 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                     </div>
                     <div className="py-2.5 flex justify-between">
                       <span className="text-slate-400">Connection Status:</span>
-                      <span className="font-bold text-emerald-400 capitalize">
-                        {consumerRecord.status}
+                      <span className={`font-bold capitalize ${
+                        consumerRecord.status === 'disconnected'
+                          ? 'text-rose-400'
+                          : hasActiveDisconnectionNotice
+                          ? 'text-amber-300'
+                          : 'text-emerald-400'
+                      }`}>
+                        {consumerRecord.status === 'disconnected'
+                          ? 'Disconnected'
+                          : hasActiveDisconnectionNotice
+                          ? 'Disconnection Notice'
+                          : consumerRecord.status}
                       </span>
                     </div>
                   </div>

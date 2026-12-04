@@ -135,7 +135,16 @@ function AppContent() {
           const sameIdentity =
             prev.id === liveCurrent.id ||
             Boolean(prev.email && liveCurrent.email && prev.email.toLowerCase() === liveCurrent.email.toLowerCase());
-          if (sameIdentity && (prev.linkedAccountNumber !== liveCurrent.linkedAccountNumber || prev.status !== liveCurrent.status || prev.id !== liveCurrent.id)) {
+          if (
+            sameIdentity &&
+            (prev.linkedAccountNumber !== liveCurrent.linkedAccountNumber ||
+              prev.status !== liveCurrent.status ||
+              prev.id !== liveCurrent.id ||
+              prev.name !== liveCurrent.name ||
+              prev.email !== liveCurrent.email ||
+              prev.contactNumber !== liveCurrent.contactNumber ||
+              prev.profileUpdatedAt !== liveCurrent.profileUpdatedAt)
+          ) {
             return { ...prev, ...liveCurrent };
           }
           return prev;
