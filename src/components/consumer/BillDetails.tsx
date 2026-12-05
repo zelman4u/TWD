@@ -180,11 +180,7 @@ export function computeBillBreakdown(
   const dueDate = reading?.dueDate || '—';
   const isOverdue = Boolean(settlement?.isOverdue);
 
-  const netRemainingDue = settlement?.isPaid
-    ? 0
-    : isOverdue
-      ? Math.max(0, Math.round((amountAfterDueDate - paidAmount) * 100) / 100)
-      : rawRemaining;
+  const netRemainingDue = settlement?.isPaid ? 0 : rawRemaining;
 
   const sequenceNo = reading?.sequenceNo || consumer.sequenceNo || '—';
   const meterBrand = reading?.meterBrand || consumer.meterBrand || 'TWD';

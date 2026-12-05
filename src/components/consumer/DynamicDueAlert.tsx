@@ -61,28 +61,38 @@ export const DynamicDueAlert: React.FC<DynamicDueAlertProps> = ({
     consumerRecord.consumerType
   );
 
-  // Filter strictly to bills with genuine remaining balance > ₱0.01
+  const incMap = computeAccountBillIncrementalMap(
+    readings,
+    consumerRecord.accountNumber,
+    consumerRecord.consumerType
+  );
+
+  // Filter strictly to bills with genuine remaining incremental balance > ₱0.01 (never resurrect 0 m³ carry-forward echo rows)
   const effectiveUnpaidBills =
-    canonical.unpaidBills.length > 0
+    canonical.issuedBills.length > 0
       ? canonical.unpaidBills
-      : (unpaidBills || []).filter(
-          (r) => getCanonicalBillSettlement(r, consumerRecord.consumerType).hasOutstandingBalance
-        );
+      : (unpaidBills || []).filter((r) => {
+          const st = getCanonicalBillSettlement(r, consumerRecord.consumerType);
+          const inc = incMap.get(String(r.id));
+          return st.hasOutstandingBalance && (inc ? inc.incrementalRemaining > 0.01 : true);
+        });
   const effectiveOverdueBills =
-    canonical.overdueBills.length > 0
+    canonical.issuedBills.length > 0
       ? canonical.overdueBills
       : (overdueBills || []).filter((r) => {
           const st = getCanonicalBillSettlement(r, consumerRecord.consumerType);
-          return st.hasOutstandingBalance && st.isOverdue;
+          const inc = incMap.get(String(r.id));
+          return st.hasOutstandingBalance && st.isOverdue && (inc ? inc.incrementalRemaining > 0.01 : true);
         });
 
   // Identify current / latest active unsettled or verified reading
   const latestReading = effectiveUnpaidBills.length > 0 ? effectiveUnpaidBills[0] : readings[0];
   const latestSt = getCanonicalBillSettlement(latestReading, consumerRecord.consumerType);
-  const grossLatestCost = latestSt.grossTotal;
-  const paidLatestAmt = latestSt.paidAmount;
-  const netLatestDue = latestSt.remainingBalance;
-  const isLatestPaid = !latestSt.hasOutstandingBalance;
+  const latestInc = incMap.get(String(latestReading.id));
+  const grossLatestCost = latestInc ? latestInc.ownCycleGross : latestSt.grossTotal;
+  const paidLatestAmt = latestInc ? latestInc.paidCredited : latestSt.paidAmount;
+  const netLatestDue = latestInc ? latestInc.incrementalRemaining : latestSt.remainingBalance;
+  const isLatestPaid = !latestSt.hasOutstandingBalance || netLatestDue <= 0.01;
 
   // Calculate Due Date for Current/Latest Reading
   const currentDueDateObj = latestSt.dueDateObj || (() => {
@@ -94,12 +104,6 @@ export const DynamicDueAlert: React.FC<DynamicDueAlertProps> = ({
   const now = new Date();
   const timeDiff = currentDueDateObj.getTime() - now.getTime();
   const remainingDays = Math.ceil(timeDiff / (1000 * 60 * 60 * 24));
-
-  const incMap = computeAccountBillIncrementalMap(
-    readings,
-    consumerRecord.accountNumber,
-    consumerRecord.consumerType
-  );
 
   // Overdue calculations strictly across genuinely unsettled overdue bills (non-double-counted)
   const overdueTotalNet = Math.round(
@@ -320,10 +324,12 @@ export const DynamicDueAlert: React.FC<DynamicDueAlertProps> = ({
 
             <div className="space-y-1.5">
               <h3 className="text-lg sm:text-xl font-bold tracking-tight text-white tabular-nums">
-                Total Overdue Due: ₱{totalOverdueWithPenalty.toFixed(2)}
-                <span className="text-xs font-normal text-slate-400 ml-2">
-                  (includes 10% late surcharge ₱{totalPenalties.toFixed(2)})
-                </span>
+                Total Overdue Due: ₱{overdueTotalNet.toFixed(2)}
+                {totalPenalties > 0 && (
+                  <span className="text-xs font-normal text-slate-400 ml-2">
+                    (After Due Date w/ 10% late surcharge +₱{totalPenalties.toFixed(2)}: ₱{totalOverdueWithPenalty.toFixed(2)})
+                  </span>
+                )}
               </h3>
               <p className="text-sm text-slate-200 leading-[1.6]">
                 {isCritical
@@ -362,7 +368,7 @@ export const DynamicDueAlert: React.FC<DynamicDueAlertProps> = ({
               id="dynamic-alert-pay-overdue-btn"
             >
               <ReceiptText className="h-4 w-4 shrink-0" />
-              <span>Upload Cashier Receipt (₱{totalOverdueWithPenalty.toFixed(2)})</span>
+              <span>Upload Cashier Receipt (₱{overdueTotalNet.toFixed(2)})</span>
             </button>
 
             <div className="flex items-center gap-2 w-full">

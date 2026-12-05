@@ -81,6 +81,67 @@ export const TARIFF_STORAGE_KEY = 'twd_live_v4_tariff_config';
 
 let memoryTariffConfig: WaterTariffConfig = { ...DEFAULT_TARIFF_CONFIG };
 
+export function sanitizeWaterTariffConfig(config: WaterTariffConfig): WaterTariffConfig {
+  const srcRes = config?.residential || DEFAULT_TARIFF_CONFIG.residential;
+  const srcComm = config?.commercial || DEFAULT_TARIFF_CONFIG.commercial;
+
+  const healTierRate = (val: any, fallback: number): number => {
+    const n = Number(val);
+    return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : fallback;
+  };
+
+  const resT1 = healTierRate(srcRes.tier1_rate, DEFAULT_TARIFF_CONFIG.residential.tier1_rate);
+  const resT2 = healTierRate(srcRes.tier2_rate, resT1);
+  const resT3 = healTierRate(srcRes.tier3_rate, resT2);
+  const resT4 = healTierRate(srcRes.tier4_rate, resT3);
+  let resBase = healTierRate(srcRes.ratePerM3 ?? srcRes.baseMinCharge, DEFAULT_TARIFF_CONFIG.residential.ratePerM3!);
+  // Auto-heal legacy 10m³ bulk minimum charge (e.g. ₱240) accidentally stored into a per-m³ field when upper tiers remain standard per-m³ rates
+  if (resT1 > 0 && resT1 < 60 && resBase >= 100 && resBase > resT1 * 4) {
+    resBase = resT1;
+  }
+
+  const commT1 = healTierRate(srcComm.tier1_rate, DEFAULT_TARIFF_CONFIG.commercial.tier1_rate);
+  const commT2 = healTierRate(srcComm.tier2_rate, commT1);
+  const commT3 = healTierRate(srcComm.tier3_rate, commT2);
+  const commT4 = healTierRate(srcComm.tier4_rate, commT3);
+  const commT5 = healTierRate(srcComm.tier5_rate, commT4);
+  let commBase = healTierRate(srcComm.ratePerM3 ?? srcComm.baseMinCharge, DEFAULT_TARIFF_CONFIG.commercial.ratePerM3!);
+  if (commT1 > 0 && commT1 < 120 && commBase >= 200 && commBase > commT1 * 4) {
+    commBase = commT1;
+  }
+
+  return {
+    ...DEFAULT_TARIFF_CONFIG,
+    ...config,
+    baselineSchema: OFFICIAL_TARIFF_BASELINE_SCHEMA,
+    residential: {
+      ratePerM3: resBase,
+      baseMinCharge: resBase,
+      tier1_rate: resT1,
+      tier2_rate: resT2,
+      tier3_rate: resT3,
+      tier4_rate: resT4,
+    },
+    commercial: {
+      ratePerM3: commBase,
+      baseMinCharge: commBase,
+      tier1_rate: commT1,
+      tier2_rate: commT2,
+      tier3_rate: commT3,
+      tier4_rate: commT4,
+      tier5_rate: commT5,
+    },
+    franchiseTaxRate:
+      typeof config?.franchiseTaxRate === 'number' && Number.isFinite(config.franchiseTaxRate) && config.franchiseTaxRate >= 0
+        ? config.franchiseTaxRate
+        : DEFAULT_TARIFF_CONFIG.franchiseTaxRate,
+    latePaymentSurchargeRate:
+      typeof config?.latePaymentSurchargeRate === 'number' && Number.isFinite(config.latePaymentSurchargeRate) && config.latePaymentSurchargeRate >= 0
+        ? config.latePaymentSurchargeRate
+        : DEFAULT_TARIFF_CONFIG.latePaymentSurchargeRate,
+  };
+}
+
 export function isOfficialBaselineSchemaConfig(config: any): config is WaterTariffConfig {
   return Boolean(
     config &&
@@ -97,8 +158,14 @@ export function getActiveTariffConfig(): WaterTariffConfig {
       if (stored) {
         const parsed = JSON.parse(stored);
         if (isOfficialBaselineSchemaConfig(parsed)) {
-          memoryTariffConfig = parsed;
-          return parsed;
+          const sanitized = sanitizeWaterTariffConfig(parsed);
+          if (JSON.stringify(sanitized) !== JSON.stringify(parsed)) {
+            try {
+              localStorage.setItem(TARIFF_STORAGE_KEY, JSON.stringify(sanitized));
+            } catch {}
+          }
+          memoryTariffConfig = sanitized;
+          return sanitized;
         }
         // Auto-migrate stale legacy (pre-v2) cached tariff schedules to the official ₱10/m³ & ₱25/m³ baseline
         const migrated = { ...DEFAULT_TARIFF_CONFIG };
@@ -112,20 +179,7 @@ export function getActiveTariffConfig(): WaterTariffConfig {
 }
 
 export function saveActiveTariffConfig(config: WaterTariffConfig): void {
-  const normalized: WaterTariffConfig = {
-    ...config,
-    baselineSchema: OFFICIAL_TARIFF_BASELINE_SCHEMA,
-    residential: {
-      ...config.residential,
-      ratePerM3: config.residential.ratePerM3 ?? config.residential.baseMinCharge,
-    },
-    commercial: {
-      ...config.commercial,
-      ratePerM3: config.commercial.ratePerM3 ?? config.commercial.baseMinCharge,
-    },
-    franchiseTaxRate: config.franchiseTaxRate ?? 0.02,
-    latePaymentSurchargeRate: config.latePaymentSurchargeRate ?? 0.10,
-  };
+  const normalized = sanitizeWaterTariffConfig(config);
   memoryTariffConfig = normalized;
   if (typeof window !== 'undefined' && window.localStorage) {
     try {
@@ -181,7 +235,7 @@ export function getEffectiveRatePerM3(
   classification: 'Residential' | 'Commercial' | 'RES' | 'COMM' = 'Residential',
   customTariff?: WaterTariffConfig
 ): number {
-  const tariff = customTariff || getActiveTariffConfig();
+  const tariff = customTariff ? sanitizeWaterTariffConfig(customTariff) : getActiveTariffConfig();
   const isComm = classification === 'Commercial' || classification === 'COMM';
   if (isComm) {
     return tariff.commercial.ratePerM3 ?? tariff.commercial.baseMinCharge ?? 25.00;
@@ -205,7 +259,7 @@ export function calculateWaterTariff(
     return 0;
   }
 
-  const tariff = customTariff || getActiveTariffConfig();
+  const tariff = customTariff ? sanitizeWaterTariffConfig(customTariff) : getActiveTariffConfig();
   const isComm = classification === 'Commercial' || classification === 'COMM';
 
   if (!isComm) {
@@ -1232,6 +1286,7 @@ export interface CanonicalAccountDelinquencySummary<T = any> {
   issuedBills: T[];
   unpaidBills: T[];
   paidBills: T[];
+  carryForwardBills: T[];
   partialBills: T[];
   unpaidFullBills: T[];
   overdueBills: T[];
@@ -1252,6 +1307,7 @@ export interface CanonicalAccountDelinquencySummary<T = any> {
  */
 export function evaluateCanonicalAccountDelinquency<
   T extends {
+    id?: string;
     status?: string;
     accountNumber?: string;
     consumerName?: string;
@@ -1297,8 +1353,27 @@ export function evaluateCanonicalAccountDelinquency<
     );
   });
 
+  // Compute non-overlapping incremental obligations so 0 m³ carried-arrears-only echo notices
+  // never inflate unpaid/overdue cycle counts or trigger false 3-cycle Disconnection Notices.
+  const combinedIncMap = new Map<string, AccountBillIncrementalBreakdown>();
+  if (normAcc) {
+    const singleMap = computeAccountBillIncrementalMap(issuedBills, normAcc, clsFallback);
+    singleMap.forEach((v, k) => combinedIncMap.set(k, v));
+  } else {
+    const accSet = new Set<string>();
+    issuedBills.forEach((b) => {
+      const bAcc = String(b.accountNumber || '').replace(/^#/, '').trim().toUpperCase();
+      if (bAcc) accSet.add(bAcc);
+    });
+    accSet.forEach((accKey) => {
+      const m = computeAccountBillIncrementalMap(issuedBills, accKey, clsFallback);
+      m.forEach((v, k) => combinedIncMap.set(k, v));
+    });
+  }
+
   const paidBills: T[] = [];
   const unpaidBills: T[] = [];
+  const carryForwardBills: T[] = [];
   const partialBills: T[] = [];
   const unpaidFullBills: T[] = [];
   const overdueBills: T[] = [];
@@ -1308,7 +1383,6 @@ export function evaluateCanonicalAccountDelinquency<
   let oldestDueTime = Infinity;
   let overdueCycles = 0;
   let hasPartialGoodwill = false;
-  let hasExplicitNoticeFlag = false;
 
   for (const bill of issuedBills) {
     const st = getCanonicalBillSettlement(
@@ -1318,6 +1392,14 @@ export function evaluateCanonicalAccountDelinquency<
     );
     if (!st.hasOutstandingBalance) {
       paidBills.push(bill);
+      continue;
+    }
+
+    const inc = bill.id !== undefined ? combinedIncMap.get(String(bill.id)) : undefined;
+    const hasIncrementalBalance = inc ? inc.incrementalRemaining > 0.01 : st.hasOutstandingBalance;
+    if (!hasIncrementalBalance) {
+      // Zero-consumption / carried-arrears-only statement whose balance already lives in an earlier bill
+      carryForwardBills.push(bill);
       continue;
     }
 
@@ -1341,9 +1423,6 @@ export function evaluateCanonicalAccountDelinquency<
         oldestDueTime = st.dueDateObj.getTime();
         oldestDueDate = st.dueDateObj.toISOString().split('T')[0];
       }
-      if (bill.isDisconnectionNoticeIssued === true) {
-        hasExplicitNoticeFlag = true;
-      }
     }
   }
 
@@ -1359,9 +1438,7 @@ export function evaluateCanonicalAccountDelinquency<
     outstandingBalance > 0.5 &&
     !hasPartialGoodwill &&
     overdueBills.length > 0 &&
-    (overdueCycles >= 2 ||
-      (maxDaysOverdue >= 60 && overdueBills.length >= 2) ||
-      hasExplicitNoticeFlag);
+    (overdueCycles >= 2 || maxDaysOverdue >= 60);
   const isCriticalDisconnectionEligible =
     outstandingBalance > 0.5 &&
     !hasPartialGoodwill &&
@@ -1372,6 +1449,7 @@ export function evaluateCanonicalAccountDelinquency<
     issuedBills,
     unpaidBills,
     paidBills,
+    carryForwardBills,
     partialBills,
     unpaidFullBills,
     overdueBills,

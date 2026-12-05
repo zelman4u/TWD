@@ -158,6 +158,7 @@ import {
   isOfficialBillIssued,
   OFFICIAL_TARIFF_BASELINE_SCHEMA,
   sanitizeMultiBillDuplicateArrears,
+  sanitizeWaterTariffConfig,
   saveActiveTariffConfig,
   WaterTariffConfig
 } from '../utils/tariffCalculator';
@@ -1418,13 +1419,17 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
 
     apiClient.getTariffConfig({ skipLogging: true })
       .then(res => {
-        if (
-          res?.config &&
-          isOfficialBaselineSchemaConfig(res.config) &&
-          (res.config.version || 0) > (getActiveTariffConfig().version || 0)
-        ) {
-          saveActiveTariffConfig(res.config);
-          setActiveTariff(res.config);
+        if (res?.config && isOfficialBaselineSchemaConfig(res.config)) {
+          const sanitized = sanitizeWaterTariffConfig(res.config);
+          const cur = getActiveTariffConfig();
+          const rVer = Number(sanitized.version || 0);
+          const curVer = Number(cur?.version || 0);
+          const rTs = new Date(sanitized.updatedAt || 0).getTime();
+          const curTs = new Date(cur?.updatedAt || 0).getTime();
+          if (rVer > curVer || (rVer === curVer && rTs > curTs)) {
+            saveActiveTariffConfig(sanitized);
+            setActiveTariff(sanitized);
+          }
         }
       })
       .catch(() => {});
@@ -1436,16 +1441,17 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
       lastAdminFirestoreTariffRef.current = nowMs;
       fetchTariffConfigFromFirestore()
         .then(cloudCfg => {
-          if (
-            cloudCfg &&
-            isOfficialBaselineSchemaConfig(cloudCfg) &&
-            (Number(cloudCfg.version || 0) > Number(getActiveTariffConfig().version || 0) ||
-              (Number(cloudCfg.version || 0) === Number(getActiveTariffConfig().version || 0) &&
-                new Date(cloudCfg.updatedAt || 0).getTime() > new Date(getActiveTariffConfig().updatedAt || 0).getTime()))
-          ) {
-            const typedCfg = cloudCfg as unknown as WaterTariffConfig;
-            saveActiveTariffConfig(typedCfg);
-            setActiveTariff(typedCfg);
+          if (cloudCfg && isOfficialBaselineSchemaConfig(cloudCfg)) {
+            const sanitized = sanitizeWaterTariffConfig(cloudCfg as unknown as WaterTariffConfig);
+            const cur = getActiveTariffConfig();
+            const cVer = Number(sanitized.version || 0);
+            const curVer = Number(cur?.version || 0);
+            const cTs = new Date(sanitized.updatedAt || 0).getTime();
+            const curTs = new Date(cur?.updatedAt || 0).getTime();
+            if (cVer > curVer || (cVer === curVer && cTs > curTs)) {
+              saveActiveTariffConfig(sanitized);
+              setActiveTariff(sanitized);
+            }
           }
         })
         .catch(() => {});
@@ -10792,18 +10798,23 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                         ])
                       )
                       .sort((a, b) => {
-                        const aUnpaid = readings.filter(r => r.accountNumber === a.accountNumber && isOfficialBillIssued(r) && getCanonicalBillSettlement(r, r.classification || a.consumerType).hasOutstandingBalance).length;
-                        const bUnpaid = readings.filter(r => r.accountNumber === b.accountNumber && isOfficialBillIssued(r) && getCanonicalBillSettlement(r, r.classification || b.consumerType).hasOutstandingBalance).length;
+                        const aInc = computeAccountBillIncrementalMap(readings, a.accountNumber, a.consumerType);
+                        const bInc = computeAccountBillIncrementalMap(readings, b.accountNumber, b.consumerType);
+                        const aUnpaid = Array.from(aInc.values()).filter(v => v.incrementalRemaining > 0.01).length;
+                        const bUnpaid = Array.from(bInc.values()).filter(v => v.incrementalRemaining > 0.01).length;
                         return bUnpaid - aUnpaid || compareConsumersCanonical(a, b); // Prioritize unpaid consumers first with deterministic tie-breaker
                       })
                       .map((c, cIdx) => {
                         const isSelected = selectedPaymentAccount?.accountNumber === c.accountNumber;
+                        const cIncMap = computeAccountBillIncrementalMap(readings, c.accountNumber, c.consumerType);
                         const consumerReadings = readings.filter(
                           r => r.accountNumber === c.accountNumber && r.status !== 'cancelled' && isOfficialBillIssued(r)
                         );
-                        const unpaidReadings = consumerReadings.filter(
-                          r => !getCanonicalBillSettlement(r, r.classification || c.consumerType).isPaid
-                        );
+                        const unpaidReadings = consumerReadings.filter(r => {
+                          const st = getCanonicalBillSettlement(r, r.classification || c.consumerType);
+                          const inc = cIncMap.get(r.id);
+                          return !st.isPaid && (inc ? inc.incrementalRemaining > 0.01 : true);
+                        });
                         const unpaidCount = unpaidReadings.length;
                         const unbilledVerifiedCount = readings.filter(
                           r => r.accountNumber === c.accountNumber && r.status === 'verified' && !isOfficialBillIssued(r)
@@ -10817,13 +10828,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                             key={`pos-cons-${c.id || c.accountNumber || c.email || c.applicationNumber || 'cons'}-${cIdx}`}
                             onClick={() => {
                               setSelectedPaymentAccount(c);
-                              const unpaidList = readings.filter(
-                                r =>
-                                  r.accountNumber === c.accountNumber &&
-                                  r.status !== 'cancelled' &&
-                                  isOfficialBillIssued(r) &&
-                                  !getCanonicalBillSettlement(r, r.classification || c.consumerType).isPaid
-                              );
+                              const unpaidList = unpaidReadings;
                               const unpaidIds = unpaidList.map(r => r.id);
                               setSelectedBillIds(unpaidIds);
                               
@@ -10938,9 +10943,17 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                                 handleIssueBillings(unbilledForSelected);
                                 setTimeout(() => {
                                   const latestReads = mockDb.getReadings();
-                                  const nowUnpaid = latestReads.filter(
-                                    r => r.accountNumber === selectedPaymentAccount.accountNumber && isOfficialBillIssued(r) && getCanonicalBillSettlement(r, r.classification || selectedPaymentAccount.consumerType).hasOutstandingBalance
+                                  const latestIncMap = computeAccountBillIncrementalMap(
+                                    latestReads,
+                                    selectedPaymentAccount.accountNumber,
+                                    selectedPaymentAccount.consumerType
                                   );
+                                  const nowUnpaid = latestReads.filter(r => {
+                                    if (r.accountNumber !== selectedPaymentAccount.accountNumber || !isOfficialBillIssued(r)) return false;
+                                    const st = getCanonicalBillSettlement(r, r.classification || selectedPaymentAccount.consumerType);
+                                    const inc = latestIncMap.get(r.id);
+                                    return st.hasOutstandingBalance && (inc ? inc.incrementalRemaining > 0.01 : true);
+                                  });
                                   setSelectedBillIds(nowUnpaid.map(r => r.id));
                                   const exactDue = computeAccountOutstandingBalance(
                                     latestReads,
@@ -10968,13 +10981,16 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                           <span className="text-[10px] font-bold text-slate-500">Select bills to settle</span>
                         </div>
 
-                        {readings.filter(
-                          r =>
-                            r.accountNumber === selectedPaymentAccount.accountNumber &&
-                            r.status !== 'cancelled' &&
-                            isOfficialBillIssued(r) &&
-                            !getCanonicalBillSettlement(r, r.classification || selectedPaymentAccount.consumerType).isPaid
-                        ).length === 0 ? (
+                        {readings.filter(r => {
+                          if (
+                            r.accountNumber !== selectedPaymentAccount.accountNumber ||
+                            r.status === 'cancelled' ||
+                            !isOfficialBillIssued(r)
+                          ) return false;
+                          const st = getCanonicalBillSettlement(r, r.classification || selectedPaymentAccount.consumerType);
+                          const inc = selectedIncMap.get(r.id);
+                          return !st.isPaid && (inc ? inc.incrementalRemaining > 0.01 : true);
+                        }).length === 0 ? (
                           <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl p-4 text-center text-xs font-bold space-y-1">
                             <CheckCircle className="h-6 w-6 text-emerald-600 mx-auto" />
                             <p>No unpaid issued bills for this account. Current balance is ₱0.00.</p>
@@ -10982,13 +10998,16 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                         ) : (
                           <div className="space-y-2 max-h-[220px] overflow-y-auto pr-1">
                             {readings
-                              .filter(
-                                r =>
-                                  r.accountNumber === selectedPaymentAccount.accountNumber &&
-                                  r.status !== 'cancelled' &&
-                                  isOfficialBillIssued(r) &&
-                                  !getCanonicalBillSettlement(r, r.classification || selectedPaymentAccount.consumerType).isPaid
-                              )
+                              .filter(r => {
+                                if (
+                                  r.accountNumber !== selectedPaymentAccount.accountNumber ||
+                                  r.status === 'cancelled' ||
+                                  !isOfficialBillIssued(r)
+                                ) return false;
+                                const st = getCanonicalBillSettlement(r, r.classification || selectedPaymentAccount.consumerType);
+                                const inc = selectedIncMap.get(r.id);
+                                return !st.isPaid && (inc ? inc.incrementalRemaining > 0.01 : true);
+                              })
                               .sort(compareReadingsCanonical)
                               .map((r, bIdx) => {
                                 const st = getCanonicalBillSettlement(r, r.classification || selectedPaymentAccount.consumerType);

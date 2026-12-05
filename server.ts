@@ -4357,14 +4357,74 @@ function isIssuedBillServer(bill: any): boolean {
   );
 }
 
+function sanitizeServerTariffConfig(config: any): any {
+  if (!config || typeof config !== "object") return null;
+  const healNum = (val: any, fallback: number): number => {
+    const n = Number(val);
+    return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : fallback;
+  };
+  const srcRes = config.residential && typeof config.residential === "object" ? config.residential : {};
+  const srcComm = config.commercial && typeof config.commercial === "object" ? config.commercial : {};
+
+  const resT1 = healNum(srcRes.tier1_rate, 10.0);
+  const resT2 = healNum(srcRes.tier2_rate, resT1);
+  const resT3 = healNum(srcRes.tier3_rate, resT2);
+  const resT4 = healNum(srcRes.tier4_rate, resT3);
+  let resBase = healNum(srcRes.ratePerM3 ?? srcRes.baseMinCharge, 10.0);
+  if (resT1 > 0 && resT1 < 60 && resBase >= 100 && resBase > resT1 * 4) {
+    resBase = resT1;
+  }
+
+  const commT1 = healNum(srcComm.tier1_rate, 25.0);
+  const commT2 = healNum(srcComm.tier2_rate, commT1);
+  const commT3 = healNum(srcComm.tier3_rate, commT2);
+  const commT4 = healNum(srcComm.tier4_rate, commT3);
+  const commT5 = healNum(srcComm.tier5_rate, commT4);
+  let commBase = healNum(srcComm.ratePerM3 ?? srcComm.baseMinCharge, 25.0);
+  if (commT1 > 0 && commT1 < 120 && commBase >= 200 && commBase > commT1 * 4) {
+    commBase = commT1;
+  }
+
+  return {
+    ...config,
+    baselineSchema: "twd_per_m3_v2",
+    residential: {
+      ratePerM3: resBase,
+      baseMinCharge: resBase,
+      tier1_rate: resT1,
+      tier2_rate: resT2,
+      tier3_rate: resT3,
+      tier4_rate: resT4,
+    },
+    commercial: {
+      ratePerM3: commBase,
+      baseMinCharge: commBase,
+      tier1_rate: commT1,
+      tier2_rate: commT2,
+      tier3_rate: commT3,
+      tier4_rate: commT4,
+      tier5_rate: commT5,
+    },
+    franchiseTaxRate:
+      typeof config.franchiseTaxRate === "number" && Number.isFinite(config.franchiseTaxRate) && config.franchiseTaxRate >= 0
+        ? config.franchiseTaxRate
+        : 0.02,
+    latePaymentSurchargeRate:
+      typeof config.latePaymentSurchargeRate === "number" && Number.isFinite(config.latePaymentSurchargeRate) && config.latePaymentSurchargeRate >= 0
+        ? config.latePaymentSurchargeRate
+        : 0.10,
+  };
+}
+
 function getEffectiveServerTariffRates(
   classification: string = "Residential",
   tariffVersion?: number
 ): { ratePerM3: number; franchiseTaxRate: number; latePaymentSurchargeRate: number } {
   const isComm = String(classification || "").toLowerCase().includes("comm");
   const ver = Number(tariffVersion || 1);
-  if (ver > 1 && inMemoryTariffConfig && typeof inMemoryTariffConfig === "object") {
-    const classCfg = isComm ? inMemoryTariffConfig.commercial : inMemoryTariffConfig.residential;
+  const safeCfg = ver > 1 ? sanitizeServerTariffConfig(inMemoryTariffConfig) : null;
+  if (ver > 1 && safeCfg) {
+    const classCfg = isComm ? safeCfg.commercial : safeCfg.residential;
     const rate =
       typeof classCfg?.ratePerM3 === "number" && classCfg.ratePerM3 > 0
         ? classCfg.ratePerM3
@@ -4373,15 +4433,11 @@ function getEffectiveServerTariffRates(
           : isComm
             ? 25.0
             : 10.0;
-    const fTaxRate =
-      typeof inMemoryTariffConfig.franchiseTaxRate === "number" && inMemoryTariffConfig.franchiseTaxRate >= 0
-        ? inMemoryTariffConfig.franchiseTaxRate
-        : 0.02;
-    const lPenRate =
-      typeof inMemoryTariffConfig.latePaymentSurchargeRate === "number" && inMemoryTariffConfig.latePaymentSurchargeRate >= 0
-        ? inMemoryTariffConfig.latePaymentSurchargeRate
-        : 0.10;
-    return { ratePerM3: rate, franchiseTaxRate: fTaxRate, latePaymentSurchargeRate: lPenRate };
+    return {
+      ratePerM3: rate,
+      franchiseTaxRate: safeCfg.franchiseTaxRate ?? 0.02,
+      latePaymentSurchargeRate: safeCfg.latePaymentSurchargeRate ?? 0.10,
+    };
   }
   return {
     ratePerM3: isComm ? 25.0 : 10.0,
@@ -4400,10 +4456,11 @@ function calculateWaterTariffServer(
   const isComm = String(classification || "").toLowerCase().includes("comm");
   const ver = Number(tariffVersion || 1);
   const { ratePerM3 } = getEffectiveServerTariffRates(classification, ver);
-  if (ver <= 1 || !inMemoryTariffConfig || typeof inMemoryTariffConfig !== "object") {
+  const safeCfg = ver > 1 ? sanitizeServerTariffConfig(inMemoryTariffConfig) : null;
+  if (ver <= 1 || !safeCfg) {
     return Math.round(usage * ratePerM3 * 100) / 100;
   }
-  const classCfg = isComm ? inMemoryTariffConfig.commercial : inMemoryTariffConfig.residential;
+  const classCfg = isComm ? safeCfg.commercial : safeCfg.residential;
   if (!classCfg || typeof classCfg !== "object") {
     return Math.round(usage * ratePerM3 * 100) / 100;
   }
@@ -6389,7 +6446,11 @@ function loadPortalSyncStore(): void {
 
     if (parsed?.tariffConfig && typeof parsed.tariffConfig === "object") {
       if (parsed.tariffConfig.baselineSchema === "twd_per_m3_v2") {
-        inMemoryTariffConfig = parsed.tariffConfig;
+        const sanitizedTariff = sanitizeServerTariffConfig(parsed.tariffConfig);
+        inMemoryTariffConfig = sanitizedTariff;
+        if (JSON.stringify(sanitizedTariff) !== JSON.stringify(parsed.tariffConfig)) {
+          cleanedStore = true;
+        }
       } else {
         inMemoryTariffConfig = null;
         cleanedStore = true;
@@ -6979,12 +7040,18 @@ app.delete("/api/announcements/:id", (req, res) => {
 });
 
 app.get("/api/tariff-config", (_req, res) => {
-  res.json({ success: true, config: inMemoryTariffConfig });
+  const sanitized = inMemoryTariffConfig ? sanitizeServerTariffConfig(inMemoryTariffConfig) : null;
+  if (sanitized && JSON.stringify(sanitized) !== JSON.stringify(inMemoryTariffConfig)) {
+    inMemoryTariffConfig = sanitized;
+    savePortalSyncStore();
+  }
+  res.json({ success: true, config: sanitized });
 });
 
 app.post("/api/tariff-config", (req, res) => {
   try {
-    const cfg = req.body || {};
+    const rawCfg = req.body || {};
+    const cfg = sanitizeServerTariffConfig(rawCfg);
     inMemoryTariffConfig = cfg;
     savePortalSyncStore();
     broadcast("tariff:updated", {
@@ -7475,7 +7542,8 @@ function reconcileConsumerDisconnectionStateServer(
   const now = Date.now();
   let changed = false;
 
-  // Canonical settlement across every issued bill (zero-balance <= ₱0.01 bills never count as unpaid or overdue)
+  // Canonical settlement across every issued bill (exclude 0 m³ carried-arrears-only echo rows via incremental map)
+  const incMap = computeAccountBillIncrementalMapServer(accountIssuedBills, consumer.consumerType || "Residential");
   const unpaidBills: any[] = [];
   const overdueBills: any[] = [];
   let maxDaysOverdue = 0;
@@ -7484,7 +7552,9 @@ function reconcileConsumerDisconnectionStateServer(
 
   for (const b of accountIssuedBills) {
     const st = getCanonicalBillSettlementServer(b, consumer.consumerType || "Residential", now);
-    if (!st.hasOutstandingBalance) {
+    const inc = b?.id !== undefined ? incMap.get(String(b.id)) : undefined;
+    const hasIncrementalBalance = inc ? inc.incrementalRemaining > 0.01 : st.hasOutstandingBalance;
+    if (!st.hasOutstandingBalance || !hasIncrementalBalance) {
       if (b.isDisconnectionNoticeIssued === true) {
         b.isDisconnectionNoticeIssued = false;
       }
@@ -7517,16 +7587,14 @@ function reconcileConsumerDisconnectionStateServer(
 
   const isExtensionActive = isConsumerExtensionActiveServer(consumer, now);
 
-  // Never flag zero-balance, non-overdue, or < 2 genuinely overdue cycles as Disconnection Notice!
+  // Never flag zero-balance, partial-paid, or within-grace-period accounts as Disconnection Notice!
   let isExceeded = false;
   if (accountIssuedBills.length > 0) {
     isExceeded =
       totalOverdueAmount > 0.5 &&
       !hasPartialPayment &&
       overdueBills.length > 0 &&
-      (overdueCycles >= 2 ||
-        overdueBills.some((b) => b.isDisconnectionNoticeIssued === true) ||
-        (maxDaysOverdue >= 60 && overdueBills.length >= 2));
+      (overdueCycles >= 2 || maxDaysOverdue >= 60);
   } else {
     const recordedBal = Number(consumer.outstandingBalance || 0);
     isExceeded = recordedBal > 0.5 && ((consumer.status as string) === "Disconnection Notice" || (consumer.status as string) === "disconnection_notice");
@@ -7546,6 +7614,16 @@ function reconcileConsumerDisconnectionStateServer(
       consumer.unpaidCyclesCount = overdueCycles;
       consumer.blockReason = `Exceeded 2-month payment grace period (${maxDaysOverdue} days overdue, ${overdueCycles} overdue cycles). Disconnection Notice issued.`;
       return { changed: true, daysOverdue: maxDaysOverdue, unpaidCycles: overdueCycles, totalOverdueAmount, transition: "updated_to_disconnection" };
+    }
+    if (
+      isCurrentlyNotice &&
+      (Number(consumer.unpaidCyclesCount || 0) !== overdueCycles ||
+        Number(consumer.gracePeriodOverdueDays || 0) !== maxDaysOverdue)
+    ) {
+      consumer.unpaidCyclesCount = overdueCycles;
+      consumer.gracePeriodOverdueDays = maxDaysOverdue;
+      consumer.blockReason = `Exceeded 2-month payment grace period (${maxDaysOverdue} days overdue, ${overdueCycles} overdue cycles). Disconnection Notice issued.`;
+      changed = true;
     }
     return { changed, daysOverdue: maxDaysOverdue, unpaidCycles: overdueCycles, totalOverdueAmount };
   } else {
@@ -9080,6 +9158,27 @@ async function syncWithSystemSitePeer(forceAll = false): Promise<void> {
     // Non-fatal
   }
 
+  // 6. Sync sanitized Tariff Schedule from System Site peer if local config is missing or older
+  try {
+    const tResp = await fetchSystemSite("/api/tariff-config", { method: "GET" });
+    if (tResp.ok) {
+      const tData = await tResp.json();
+      const remoteCfg = tData?.config ? sanitizeServerTariffConfig(tData.config) : null;
+      if (remoteCfg) {
+        const remoteVer = Number(remoteCfg.version || 0);
+        const localVer = Number(inMemoryTariffConfig?.version || 0);
+        const remoteTs = remoteCfg.updatedAt ? new Date(remoteCfg.updatedAt).getTime() || 0 : 0;
+        const localTs = inMemoryTariffConfig?.updatedAt ? new Date(inMemoryTariffConfig.updatedAt).getTime() || 0 : 0;
+        if (!inMemoryTariffConfig || remoteVer > localVer || (remoteVer === localVer && remoteTs > localTs)) {
+          inMemoryTariffConfig = remoteCfg;
+          storeChanged = true;
+        }
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
+
   if (storeChanged) {
     savePortalSyncStore();
   }
@@ -9521,10 +9620,10 @@ async function hydrateServerStateFromFirestore(): Promise<void> {
           const remoteTs = tDoc.updatedAt ? new Date(tDoc.updatedAt).getTime() : 0;
           const localTs = inMemoryTariffConfig?.updatedAt ? new Date(inMemoryTariffConfig.updatedAt).getTime() : 0;
           if (!inMemoryTariffConfig || remoteVer > localVer || (remoteVer === localVer && remoteTs > localTs)) {
-            inMemoryTariffConfig = {
+            inMemoryTariffConfig = sanitizeServerTariffConfig({
               ...tDoc,
               baselineSchema: tDoc.baselineSchema || "twd_per_m3_v2",
-            };
+            });
             portalChanged = true;
           }
         }

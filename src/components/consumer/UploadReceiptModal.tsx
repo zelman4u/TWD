@@ -30,6 +30,7 @@ import { apiClient, safeBackendFetch } from '../../services/apiClient';
 import { pushIssuedConsumerToFirestore } from '../../services/firebaseDb';
 import { sendRealtimeMessage } from '../../services/realtimeSocket';
 import {
+  computeAccountBillIncrementalMap,
   getCanonicalBillSettlement,
   computeAccountOutstandingBalance,
   evaluateCanonicalAccountDelinquency,
@@ -104,27 +105,53 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
     ? allReadings 
     : (reading ? [reading] : mockDb.getReadings().filter(r => r && String(r.accountNumber || '').replace(/^#/, '').trim().toUpperCase() === cleanConsumerAcc));
 
-  const unpaidReadings = safeAllReadings.filter(
-    r => r && r.status !== 'cancelled' && getCanonicalBillSettlement(r, consumerRecord.consumerType).hasOutstandingBalance
+  const incMap = computeAccountBillIncrementalMap(
+    safeAllReadings,
+    cleanConsumerAcc,
+    consumerRecord.consumerType
   );
-  const targetReading = reading || (unpaidReadings.length > 0 ? unpaidReadings[0] : null);
+
+  const unpaidReadings = safeAllReadings.filter((r) => {
+    if (!r || r.status === 'cancelled') return false;
+    const st = getCanonicalBillSettlement(r, consumerRecord.consumerType);
+    if (!st.hasOutstandingBalance) return false;
+    const inc = incMap.get(String(r.id));
+    return inc ? inc.incrementalRemaining > 0.01 : true;
+  });
+  const readingInc = reading ? incMap.get(String(reading.id)) : undefined;
+  const readingHasRealRemaining =
+    reading && (readingInc ? readingInc.incrementalRemaining > 0.01 : getCanonicalBillSettlement(reading, consumerRecord.consumerType).hasOutstandingBalance);
+  const targetReading = readingHasRealRemaining
+    ? reading
+    : unpaidReadings.length > 0
+      ? unpaidReadings[0]
+      : reading || null;
 
   const [selectedReadingId, setSelectedReadingId] = useState<string>(targetReading?.id || '');
   const activeReading = safeAllReadings.find(r => r.id === selectedReadingId) || targetReading;
 
-  // Canonical Settlement Calculation (locks gross assessment across partial/full payments)
+  // Canonical Settlement Calculation (locks gross assessment across partial/full payments without double-counting carry-forward arrears)
   const activeSettlement = activeReading
     ? getCanonicalBillSettlement(activeReading, consumerRecord.consumerType)
     : null;
-  const grossCost = activeSettlement
-    ? activeSettlement.grossTotal
-    : activeReading
-      ? calculateCostOf(activeReading, consumerRecord.consumerType)
-      : 0;
-  const alreadyPaid = activeSettlement ? activeSettlement.paidAmount : (activeReading?.paidAmount || 0);
-  const currentNetDue = activeSettlement
-    ? activeSettlement.remainingBalance
-    : Math.max(0, Math.round((grossCost - alreadyPaid) * 100) / 100);
+  const activeInc = activeReading ? incMap.get(String(activeReading.id)) : undefined;
+  const grossCost = activeInc
+    ? activeInc.ownCycleGross
+    : activeSettlement
+      ? activeSettlement.grossTotal
+      : activeReading
+        ? calculateCostOf(activeReading, consumerRecord.consumerType)
+        : 0;
+  const alreadyPaid = activeInc
+    ? activeInc.paidCredited
+    : activeSettlement
+      ? activeSettlement.paidAmount
+      : (activeReading?.paidAmount || 0);
+  const currentNetDue = activeInc
+    ? activeInc.incrementalRemaining
+    : activeSettlement
+      ? activeSettlement.remainingBalance
+      : Math.max(0, Math.round((grossCost - alreadyPaid) * 100) / 100);
 
   // Strict 50% minimum rule
   const minPartialAmount = Math.round((currentNetDue * 0.50) * 100) / 100;
@@ -154,9 +181,11 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
     if (activeReading) {
       setSelectedReadingId(activeReading.id);
       const settlement = getCanonicalBillSettlement(activeReading, consumerRecord.consumerType);
+      const inc = incMap.get(String(activeReading.id));
+      const remBal = inc ? inc.incrementalRemaining : settlement.remainingBalance;
       setSettlementType('full');
-      setPaymentAmount(settlement.remainingBalance.toFixed(2));
-      setOrNumber(`OR-2024-${Math.floor(100000 + Math.random() * 900000)}`);
+      setPaymentAmount(remBal.toFixed(2));
+      setOrNumber(`OR-${new Date().getFullYear()}-${Math.floor(100000 + Math.random() * 900000)}`);
       setReceiptPhotoUrl(activeReading.paymentReceiptUrl || null);
       setSmartScanResult(null);
       setValidationError(null);
@@ -613,25 +642,34 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
             <select
               value={selectedReadingId}
               onChange={(e) => {
-                const target = allReadings.find(r => r.id === e.target.value);
+                const target = safeAllReadings.find(r => r.id === e.target.value);
                 if (target) {
                   setSelectedReadingId(target.id);
-                  const gross = calculateCostOf(target, consumerRecord.consumerType);
-                  const paid = target.paidAmount || 0;
-                  const net = Math.max(0, gross - paid);
+                  const inc = incMap.get(String(target.id));
+                  const st = getCanonicalBillSettlement(target, consumerRecord.consumerType);
+                  const net = inc ? inc.incrementalRemaining : st.remainingBalance;
                   setPaymentAmount(net.toFixed(2));
                   setSmartScanResult(null);
                 }
               }}
               className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs font-bold text-white focus:border-blue-500 focus:outline-none"
             >
-              {allReadings.map(r => {
-                const gross = calculateCostOf(r, consumerRecord.consumerType);
-                const paid = r.paidAmount || 0;
-                const net = Math.max(0, gross - paid);
+              {(unpaidReadings.length > 0
+                ? unpaidReadings
+                : safeAllReadings.filter(r => r && r.status !== 'cancelled')
+              ).map(r => {
+                const inc = incMap.get(String(r.id));
+                const st = getCanonicalBillSettlement(r, consumerRecord.consumerType);
+                const net = inc ? inc.incrementalRemaining : st.remainingBalance;
+                const statusBadge =
+                  net <= 0.01
+                    ? 'PAID'
+                    : st.isPartial
+                      ? 'PARTIAL'
+                      : 'UNPAID';
                 return (
                   <option key={r.id} value={r.id}>
-                    {r.billingPeriod} — {r.consumption} m³ (Due: ₱{net.toFixed(2)}) [{r.paymentStatus?.toUpperCase() || 'UNPAID'}]
+                    {r.billingPeriod} — {r.consumption} m³ (Due: ₱{net.toFixed(2)}) [{statusBadge}]
                   </option>
                 );
               })}

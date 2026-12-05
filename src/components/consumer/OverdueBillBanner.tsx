@@ -76,9 +76,20 @@ export const OverdueBillBanner: React.FC<OverdueBillBannerProps> = ({
   calculateCostOf,
   hasReadOverdueNotification = false,
 }) => {
-  const effectiveOverdueBills = (overdueBills || []).filter((b) => {
+  const rawFilteredOverdue = (overdueBills || []).filter((b) => {
     const st = getCanonicalBillSettlement(b, consumerRecord?.consumerType);
     return st.hasOutstandingBalance && st.isOverdue;
+  });
+
+  const incMap = computeAccountBillIncrementalMap(
+    rawFilteredOverdue,
+    consumerRecord?.accountNumber,
+    consumerRecord?.consumerType
+  );
+
+  const effectiveOverdueBills = rawFilteredOverdue.filter((b) => {
+    const inc = incMap.get(String(b.id));
+    return inc ? inc.incrementalRemaining > 0.01 : true;
   });
 
   const primaryBillId = effectiveOverdueBills[0]?.id || '';
@@ -121,11 +132,6 @@ export const OverdueBillBanner: React.FC<OverdueBillBannerProps> = ({
 
   const isMinimized = bannerMode === 'minimized';
 
-  const incMap = computeAccountBillIncrementalMap(
-    effectiveOverdueBills,
-    consumerRecord?.accountNumber,
-    consumerRecord?.consumerType
-  );
   const primaryBill = effectiveOverdueBills[0];
   const primarySt = getCanonicalBillSettlement(primaryBill, consumerRecord.consumerType);
   const primaryInc = incMap.get(String(primaryBill.id));

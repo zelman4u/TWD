@@ -24,6 +24,7 @@ import { apiClient } from './services/apiClient';
 import {
   getActiveTariffConfig,
   isOfficialBaselineSchemaConfig,
+  sanitizeWaterTariffConfig,
   saveActiveTariffConfig,
   WaterTariffConfig,
 } from './utils/tariffCalculator';
@@ -98,14 +99,16 @@ function AppContent() {
           })
           .catch(() => {});
         const applyRemoteTariff = (cfg: any) => {
-          if (
-            cfg &&
-            isOfficialBaselineSchemaConfig(cfg) &&
-            (Number(cfg.version || 0) > Number(getActiveTariffConfig().version || 0) ||
-              (Number(cfg.version || 0) === Number(getActiveTariffConfig().version || 0) &&
-                new Date(cfg.updatedAt || 0).getTime() > new Date(getActiveTariffConfig().updatedAt || 0).getTime()))
-          ) {
-            saveActiveTariffConfig(cfg as WaterTariffConfig);
+          if (cfg && isOfficialBaselineSchemaConfig(cfg)) {
+            const sanitized = sanitizeWaterTariffConfig(cfg as WaterTariffConfig);
+            const cur = getActiveTariffConfig();
+            if (
+              Number(sanitized.version || 0) > Number(cur.version || 0) ||
+              (Number(sanitized.version || 0) === Number(cur.version || 0) &&
+                new Date(sanitized.updatedAt || 0).getTime() > new Date(cur.updatedAt || 0).getTime())
+            ) {
+              saveActiveTariffConfig(sanitized);
+            }
           }
         };
         apiClient.getTariffConfig({ skipLogging: true }).then((res) => applyRemoteTariff(res?.config)).catch(() => {});

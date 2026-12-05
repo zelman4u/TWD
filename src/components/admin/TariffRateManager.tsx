@@ -28,6 +28,7 @@ import {
   WaterTariffConfig,
   DEFAULT_TARIFF_CONFIG,
   getActiveTariffConfig,
+  sanitizeWaterTariffConfig,
   calculateWaterTariff,
   calculateFranchiseTax,
 } from '../../utils/tariffCalculator';
@@ -69,7 +70,7 @@ export const TariffRateManager: React.FC<TariffRateManagerProps> = ({
   const toast = useToast();
 
   // Active saved tariff
-  const [activeTariff, setActiveTariff] = useState<WaterTariffConfig>(() => getActiveTariffConfig());
+  const [activeTariff, setActiveTariff] = useState<WaterTariffConfig>(() => sanitizeWaterTariffConfig(getActiveTariffConfig()));
 
   // Target classification state: 'Residential' | 'Commercial' | 'both'
   const [targetScope, setTargetScope] = useState<TargetScope>('Residential');
@@ -249,12 +250,12 @@ export const TariffRateManager: React.FC<TariffRateManagerProps> = ({
   const handleApplyTariff = async () => {
     setIsApplying(true);
     try {
-      const finalConfig: WaterTariffConfig = {
+      const finalConfig: WaterTariffConfig = sanitizeWaterTariffConfig({
         ...formConfig,
         version: (activeTariff.version || 1) + 1,
         updatedAt: new Date().toISOString(),
         updatedBy: currentUser.name || 'Admin Operations Staff',
-      };
+      });
 
       mockDb.saveTariffConfig(finalConfig);
       setActiveTariff(finalConfig);
@@ -758,19 +759,19 @@ export const TariffRateManager: React.FC<TariffRateManagerProps> = ({
                   <div className="space-y-2">
                     <span className="text-xs font-black text-emerald-400 flex items-center gap-1.5">
                       <Home className="h-3.5 w-3.5" />
-                      <span>Residential Brackets (₱/m³)</span>
+                      <span>Residential Brackets (₱/m³ per cubic meter)</span>
                     </span>
                     <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs font-mono">
                       {[
-                        { label: '0–10 m³', key: 'base' as const, cur: activeResRate, val: effectiveResRate },
-                        { label: '11–20 m³', key: 'tier1_rate' as const, cur: activeTariff.residential.tier1_rate, val: formConfig.residential.tier1_rate },
-                        { label: '21–30 m³', key: 'tier2_rate' as const, cur: activeTariff.residential.tier2_rate, val: formConfig.residential.tier2_rate },
-                        { label: '31–40 m³', key: 'tier3_rate' as const, cur: activeTariff.residential.tier3_rate, val: formConfig.residential.tier3_rate },
-                        { label: '41+ m³', key: 'tier4_rate' as const, cur: activeTariff.residential.tier4_rate, val: formConfig.residential.tier4_rate },
+                        { label: '0–10 m³ (₱/m³)', key: 'base' as const, cur: activeResRate, val: effectiveResRate },
+                        { label: '11–20 m³ (₱/m³)', key: 'tier1_rate' as const, cur: activeTariff.residential.tier1_rate, val: formConfig.residential.tier1_rate },
+                        { label: '21–30 m³ (₱/m³)', key: 'tier2_rate' as const, cur: activeTariff.residential.tier2_rate, val: formConfig.residential.tier2_rate },
+                        { label: '31–40 m³ (₱/m³)', key: 'tier3_rate' as const, cur: activeTariff.residential.tier3_rate, val: formConfig.residential.tier3_rate },
+                        { label: '41+ m³ (₱/m³)', key: 'tier4_rate' as const, cur: activeTariff.residential.tier4_rate, val: formConfig.residential.tier4_rate },
                       ].map((tier) => (
                         <div key={tier.label} className="p-2.5 bg-[#131D2E] rounded-xl border border-[#223147]">
                           <span className="text-[10px] text-slate-400 block font-sans">{tier.label}</span>
-                          <span className="text-[10px] text-slate-500 block">Now: ₱{tier.cur.toFixed(2)}</span>
+                          <span className="text-[10px] text-slate-500 block">Now: ₱{tier.cur.toFixed(2)}/m³</span>
                           <input
                             type="number"
                             step="0.25"
@@ -791,6 +792,14 @@ export const TariffRateManager: React.FC<TariffRateManagerProps> = ({
                         </div>
                       ))}
                     </div>
+                    {effectiveResRate >= 100 && (
+                      <div className="p-2.5 bg-amber-950/60 border border-amber-500/40 rounded-xl text-[11px] text-amber-200 flex items-start gap-2">
+                        <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+                        <span>
+                          Notice: <strong>0–10 m³</strong> is a <strong>per-cubic-meter rate (₱/m³)</strong>, not a 10 m³ flat minimum. Entering ₱{effectiveResRate.toFixed(2)}/m³ charges ₱{(effectiveResRate * 10).toFixed(2)} for 10 m³. Standard baseline is ₱10.00/m³.
+                        </span>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -798,20 +807,20 @@ export const TariffRateManager: React.FC<TariffRateManagerProps> = ({
                   <div className="space-y-2 pt-2 border-t border-[#223147]">
                     <span className="text-xs font-black text-blue-400 flex items-center gap-1.5">
                       <Building2 className="h-3.5 w-3.5" />
-                      <span>Commercial Brackets (₱/m³)</span>
+                      <span>Commercial Brackets (₱/m³ per cubic meter)</span>
                     </span>
                     <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs font-mono">
                       {[
-                        { label: '0–10 m³', key: 'base' as const, cur: activeCommRate, val: effectiveCommRate },
-                        { label: '11–20 m³', key: 'tier1_rate' as const, cur: activeTariff.commercial.tier1_rate, val: formConfig.commercial.tier1_rate },
-                        { label: '21–30 m³', key: 'tier2_rate' as const, cur: activeTariff.commercial.tier2_rate, val: formConfig.commercial.tier2_rate },
-                        { label: '31–40 m³', key: 'tier3_rate' as const, cur: activeTariff.commercial.tier3_rate, val: formConfig.commercial.tier3_rate },
-                        { label: '41–50 m³', key: 'tier4_rate' as const, cur: activeTariff.commercial.tier4_rate, val: formConfig.commercial.tier4_rate },
-                        { label: '51+ m³', key: 'tier5_rate' as const, cur: activeTariff.commercial.tier5_rate, val: formConfig.commercial.tier5_rate },
+                        { label: '0–10 m³ (₱/m³)', key: 'base' as const, cur: activeCommRate, val: effectiveCommRate },
+                        { label: '11–20 m³ (₱/m³)', key: 'tier1_rate' as const, cur: activeTariff.commercial.tier1_rate, val: formConfig.commercial.tier1_rate },
+                        { label: '21–30 m³ (₱/m³)', key: 'tier2_rate' as const, cur: activeTariff.commercial.tier2_rate, val: formConfig.commercial.tier2_rate },
+                        { label: '31–40 m³ (₱/m³)', key: 'tier3_rate' as const, cur: activeTariff.commercial.tier3_rate, val: formConfig.commercial.tier3_rate },
+                        { label: '41–50 m³ (₱/m³)', key: 'tier4_rate' as const, cur: activeTariff.commercial.tier4_rate, val: formConfig.commercial.tier4_rate },
+                        { label: '51+ m³ (₱/m³)', key: 'tier5_rate' as const, cur: activeTariff.commercial.tier5_rate, val: formConfig.commercial.tier5_rate },
                       ].map((tier) => (
                         <div key={tier.label} className="p-2.5 bg-[#131D2E] rounded-xl border border-[#223147]">
                           <span className="text-[10px] text-slate-400 block font-sans">{tier.label}</span>
-                          <span className="text-[10px] text-slate-500 block">Now: ₱{tier.cur.toFixed(2)}</span>
+                          <span className="text-[10px] text-slate-500 block">Now: ₱{tier.cur.toFixed(2)}/m³</span>
                           <input
                             type="number"
                             step="0.50"
@@ -832,6 +841,14 @@ export const TariffRateManager: React.FC<TariffRateManagerProps> = ({
                         </div>
                       ))}
                     </div>
+                    {effectiveCommRate >= 200 && (
+                      <div className="p-2.5 bg-amber-950/60 border border-amber-500/40 rounded-xl text-[11px] text-amber-200 flex items-start gap-2">
+                        <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+                        <span>
+                          Notice: <strong>0–10 m³</strong> is a <strong>per-cubic-meter rate (₱/m³)</strong>, not a 10 m³ flat minimum. Standard baseline is ₱25.00/m³.
+                        </span>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

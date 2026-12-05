@@ -103,6 +103,7 @@ import { useLoading } from '../context/LoadingContext';
 import {
   calculateWaterTariff,
   calculateFranchiseTax,
+  computeAccountBillIncrementalMap,
   computeAccountOutstandingBalance,
   evaluateCanonicalAccountDelinquency,
   getActiveTariffConfig,
@@ -113,6 +114,7 @@ import {
   isConsumerExtensionActive as checkConsumerExtensionActive,
   isOfficialBaselineSchemaConfig,
   isOfficialBillIssued,
+  sanitizeWaterTariffConfig,
   saveActiveTariffConfig,
   WaterTariffConfig
 } from '../utils/tariffCalculator';
@@ -444,6 +446,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
   const [consumerUsageSearch, setConsumerUsageSearch] = useState('');
   const [consumerNotifSearch, setConsumerNotifSearch] = useState('');
   const [consumerBillsPage, setConsumerBillsPage] = useState(1);
+  const [showCarryForwardNotices, setShowCarryForwardNotices] = useState(false);
   const [consumerUsagePage, setConsumerUsagePage] = useState(1);
   const [selectedUsageReadingModal, setSelectedUsageReadingModal] = useState<MeterReading | null>(null);
 
@@ -2078,7 +2081,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
             ...record,
             status: 'Disconnection Notice',
             statusUpdatedAt: record.statusUpdatedAt || new Date().toISOString(),
-            unpaidCyclesCount: canonicalDelinquency.overdueBills.length,
+            unpaidCyclesCount: canonicalDelinquency.overdueCycles,
           };
           shouldCommitRecordAtEnd = true;
         }
@@ -2176,13 +2179,17 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
 
         apiClient.getTariffConfig({ skipLogging: true })
           .then(res => {
-            if (
-              res?.config &&
-              isOfficialBaselineSchemaConfig(res.config) &&
-              (res.config.version || 0) > (getActiveTariffConfig().version || 0)
-            ) {
-              saveActiveTariffConfig(res.config);
-              setActiveTariff(res.config);
+            if (res?.config && isOfficialBaselineSchemaConfig(res.config)) {
+              const sanitized = sanitizeWaterTariffConfig(res.config);
+              const cur = getActiveTariffConfig();
+              const rVer = Number(sanitized.version || 0);
+              const curVer = Number(cur?.version || 0);
+              const rTs = new Date(sanitized.updatedAt || 0).getTime();
+              const curTs = new Date(cur?.updatedAt || 0).getTime();
+              if (rVer > curVer || (rVer === curVer && rTs > curTs)) {
+                saveActiveTariffConfig(sanitized);
+                setActiveTariff(sanitized);
+              }
             }
           })
           .catch(() => {});
@@ -2192,14 +2199,15 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
           fetchTariffConfigFromFirestore()
             .then(fsTariff => {
               if (fsTariff && isOfficialBaselineSchemaConfig(fsTariff as any)) {
+                const sanitized = sanitizeWaterTariffConfig(fsTariff as WaterTariffConfig);
                 const cur = getActiveTariffConfig();
-                const fsVer = Number(fsTariff.version || 0);
+                const fsVer = Number(sanitized.version || 0);
                 const curVer = Number(cur?.version || 0);
-                const fsTs = new Date(fsTariff.updatedAt || 0).getTime();
+                const fsTs = new Date(sanitized.updatedAt || 0).getTime();
                 const curTs = new Date(cur?.updatedAt || 0).getTime();
                 if (fsVer > curVer || (fsVer === curVer && fsTs > curTs)) {
-                  saveActiveTariffConfig(fsTariff as WaterTariffConfig);
-                  setActiveTariff(fsTariff as WaterTariffConfig);
+                  saveActiveTariffConfig(sanitized);
+                  setActiveTariff(sanitized);
                 }
               }
             })
@@ -2743,7 +2751,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
         loadConsumerInfo(true);
       } else if (data.type === 'tariff:updated') {
         if (data.payload?.config && isOfficialBaselineSchemaConfig(data.payload.config)) {
-          saveActiveTariffConfig(data.payload.config);
+          saveActiveTariffConfig(sanitizeWaterTariffConfig(data.payload.config));
         }
         setActiveTariff(getActiveTariffConfig());
         loadConsumerInfo(true);
@@ -6234,6 +6242,11 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
             
             {/* Complete Bills Search, Billed vs Billing History Split & Responsive Interactive Ledger */}
             {(() => {
+              const billsIncMap = computeAccountBillIncrementalMap(
+                readings,
+                consumerRecord?.accountNumber || currentUser.linkedAccountNumber || '',
+                consumerRecord?.consumerType || 'Residential'
+              );
               const sourceBills = consumerBillingSection === 'billed' ? unpaidBills : paidBills;
               const filteredBills = sourceBills
                 .filter(r => {
@@ -6245,8 +6258,10 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                   }
                   return true;
                 })
-                .filter(r =>
-                  smartMatch(consumerBillSearch, [
+                .filter(r => {
+                  const inc = billsIncMap.get(String(r.id));
+                  const rowAmt = inc ? inc.ownCycleGross : calculateCostOf(r, consumerRecord?.consumerType);
+                  return smartMatch(consumerBillSearch, [
                     r.billingPeriod,
                     r.id,
                     r.orNumber,
@@ -6260,12 +6275,13 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                     formatOdometerReading(r.previousReading),
                     formatOdometerReading(r.presentReading ?? r.currentReading),
                     `${r.consumption} m3`,
-                    calculateCostOf(r, consumerRecord?.consumerType).toFixed(2)
-                  ])
-                )
+                    rowAmt.toFixed(2)
+                  ]);
+                })
                 .sort(compareReadingsCanonical);
               const safeBillsPage = Math.min(consumerBillsPage, Math.max(1, Math.ceil(filteredBills.length / 10)));
               const paginatedBills = filteredBills.slice((safeBillsPage - 1) * 10, safeBillsPage * 10);
+              const carryForwardList = delinquencySummary.carryForwardBills || [];
 
               return (
                 <>
@@ -6466,10 +6482,11 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                           </tr>
                         ) : paginatedBills.map((r, idx) => {
                         const st = getCanonicalBillSettlement(r, consumerRecord.consumerType);
-                        const totalAmount = st.grossTotal;
+                        const inc = billsIncMap.get(String(r.id));
+                        const totalAmount = inc ? inc.ownCycleGross : st.grossTotal;
                         const isPaid = st.isPaid;
-                        const paidAmt = isPaid ? Math.max(totalAmount, st.paidAmount) : st.paidAmount;
-                        const remainingDue = st.remainingBalance;
+                        const paidAmt = isPaid ? Math.max(totalAmount, inc ? inc.paidCredited : st.paidAmount) : (inc ? inc.paidCredited : st.paidAmount);
+                        const remainingDue = inc ? inc.incrementalRemaining : st.remainingBalance;
                         const isPartial = st.isPartial;
                         const isHighlight = highlightedReadingId === r.id;
 
@@ -6547,7 +6564,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                                 </span>
                               ) : (
                                 <span className="text-rose-300 font-black bg-rose-950/80 px-2 py-0.5 rounded border border-rose-800/80 inline-block">
-                                  ₱{totalAmount.toFixed(2)}
+                                  ₱{remainingDue.toFixed(2)}
                                 </span>
                               )}
                             </td>
@@ -6695,10 +6712,11 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                   </div>
                 ) : paginatedBills.map((r, idx) => {
                     const st = getCanonicalBillSettlement(r, consumerRecord.consumerType);
-                    const totalAmount = st.grossTotal;
+                    const inc = billsIncMap.get(String(r.id));
+                    const totalAmount = inc ? inc.ownCycleGross : st.grossTotal;
                     const isPaid = st.isPaid;
-                    const paidAmt = isPaid ? Math.max(totalAmount, st.paidAmount) : st.paidAmount;
-                    const remainingDue = st.remainingBalance;
+                    const paidAmt = isPaid ? Math.max(totalAmount, inc ? inc.paidCredited : st.paidAmount) : (inc ? inc.paidCredited : st.paidAmount);
+                    const remainingDue = inc ? inc.incrementalRemaining : st.remainingBalance;
                     const isPartial = st.isPartial;
                     const isHighlight = highlightedReadingId === r.id;
 
@@ -6853,6 +6871,64 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                 itemName={consumerBillingSection === 'billed' ? 'bills to settle' : 'cleared bills'}
               />
             </div>
+
+            {consumerBillingSection === 'billed' && carryForwardList.length > 0 && (
+              <div className="bg-slate-900/70 border border-slate-800 rounded-2xl overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setShowCarryForwardNotices(prev => !prev)}
+                  className="w-full px-5 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-slate-800/40 transition cursor-pointer"
+                  id="toggle-carry-forward-notices-btn"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <Info className="h-4 w-4 text-sky-400 shrink-0" />
+                    <div className="min-w-0">
+                      <span className="text-xs font-bold text-slate-200 block">
+                        0 m³ Carry-Forward Statements ({carryForwardList.length})
+                      </span>
+                      <span className="text-[11px] text-slate-400 block truncate">
+                        Zero-consumption monthly reminders carrying prior unpaid arrears (excluded from duplicate billing &amp; balance totals).
+                      </span>
+                    </div>
+                  </div>
+                  <span className="text-[11px] font-bold text-sky-400 shrink-0">
+                    {showCarryForwardNotices ? 'Hide' : 'Inspect'}
+                  </span>
+                </button>
+                {showCarryForwardNotices && (
+                  <div className="border-t border-slate-800 divide-y divide-slate-800/80">
+                    {carryForwardList.map((cf, cfIdx) => {
+                      const cfSt = getCanonicalBillSettlement(cf, consumerRecord?.consumerType);
+                      return (
+                        <div
+                          key={`cf-bill-${cf.id || cfIdx}`}
+                          onClick={() => {
+                            setBillDetailsReading(cf);
+                            setIsBillDetailsOpen(true);
+                          }}
+                          className="px-5 py-3 flex flex-wrap items-center justify-between gap-3 text-xs hover:bg-slate-800/40 cursor-pointer"
+                        >
+                          <div className="min-w-0">
+                            <span className="font-bold text-slate-200 block">{cf.billingPeriod}</span>
+                            <span className="text-[10px] font-mono text-slate-400">
+                              #{cf.id} · Dial {formatOdometerReading(cf.previousReading)} → {formatOdometerReading(cf.presentReading ?? cf.currentReading)} (0 m³)
+                            </span>
+                          </div>
+                          <div className="text-right font-mono tabular-nums">
+                            <span className="text-[11px] text-slate-300 block">
+                              Cycle Charge: ₱0.00 · Carried Arrears: ₱{cfSt.arrears.toFixed(2)}
+                            </span>
+                            <span className="text-[10px] text-slate-500">
+                              Due {cf.dueDate || '—'} · Click to inspect notice
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
             </>
           );
         })()}
