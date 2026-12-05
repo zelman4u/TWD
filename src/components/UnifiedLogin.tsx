@@ -163,47 +163,49 @@ export default function UnifiedLogin({ onLoginSuccess, onBackToHome, onNavigateT
         );
       });
 
-      // Query central server (bounded timeout) AND Cloud Firestore in parallel WITHOUT mutating state before auth passes
-      const [serverResolved, firestoreResolved] = await Promise.all([
-        (async () => {
-          const controller = new AbortController();
-          const abortTimer = setTimeout(() => controller.abort(), 4000);
-          try {
-            const resp = await fetch('/api/consumers/resolve-account', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              signal: controller.signal,
-              body: JSON.stringify({
-                email: effectiveLookupEmail || undefined,
-                userId: matchedUser?.id || localMatchedConsumer?.linkedUserId,
-                accountNumber: effectiveLookupAcc || matchedUser?.linkedAccountNumber,
-                name: matchedUser?.name || localMatchedConsumer?.name,
-                password: inputPassword,
-                verifyPassword: false,
-                includeAuthMeta: true,
-              }),
-            });
-            if (resp.status === 401) {
-              const errBody = await resp.json().catch(() => null);
-              return { authFailed: Boolean(errBody?.authFailed) };
-            }
-            if (resp.ok) {
-              return await resp.json().catch(() => null);
-            }
-          } catch {
-            // Non-fatal if offline or server waking up
-          } finally {
-            clearTimeout(abortTimer);
+      // Query central server first (bounded timeout) and only fall back to Cloud Firestore if needed
+      const serverResolved = await (async () => {
+        const controller = new AbortController();
+        const abortTimer = setTimeout(() => controller.abort(), 4000);
+        try {
+          const resp = await fetch('/api/consumers/resolve-account', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: JSON.stringify({
+              email: effectiveLookupEmail || undefined,
+              userId: matchedUser?.id || localMatchedConsumer?.linkedUserId,
+              accountNumber: effectiveLookupAcc || matchedUser?.linkedAccountNumber,
+              name: matchedUser?.name || localMatchedConsumer?.name,
+              password: inputPassword,
+              verifyPassword: false,
+              includeAuthMeta: true,
+            }),
+          });
+          if (resp.status === 401) {
+            const errBody = await resp.json().catch(() => null);
+            return { authFailed: Boolean(errBody?.authFailed) };
           }
-          return null;
-        })(),
-        resolveConsumerAccountInFirestore({
-          email: effectiveLookupEmail || undefined,
-          userId: matchedUser?.id || localMatchedConsumer?.linkedUserId,
-          accountNumber: effectiveLookupAcc || matchedUser?.linkedAccountNumber,
-          name: matchedUser?.name || localMatchedConsumer?.name,
-        }).catch(() => null),
-      ]);
+          if (resp.ok) {
+            return await resp.json().catch(() => null);
+          }
+        } catch {
+          // Non-fatal if offline or server waking up
+        } finally {
+          clearTimeout(abortTimer);
+        }
+        return null;
+      })();
+
+      const firestoreResolved =
+        !serverResolved || (!serverResolved.authFailed && (!serverResolved.user || !serverResolved.isIssued))
+          ? await resolveConsumerAccountInFirestore({
+              email: effectiveLookupEmail || undefined,
+              userId: matchedUser?.id || localMatchedConsumer?.linkedUserId,
+              accountNumber: effectiveLookupAcc || matchedUser?.linkedAccountNumber,
+              name: matchedUser?.name || localMatchedConsumer?.name,
+            }).catch(() => null)
+          : null;
 
       // Direct Firestore user lookup if neither local nor parallel resolvers returned a user with a password
       let directFirestoreUser: User | null = null;

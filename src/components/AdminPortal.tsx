@@ -1417,9 +1417,11 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
       })
       .catch(() => {});
 
+    let adminApiTariffApplied = false;
     apiClient.getTariffConfig({ skipLogging: true })
       .then(res => {
         if (res?.config && isOfficialBaselineSchemaConfig(res.config)) {
+          adminApiTariffApplied = true;
           const sanitized = sanitizeWaterTariffConfig(res.config);
           const cur = getActiveTariffConfig();
           const rVer = Number(sanitized.version || 0);
@@ -1432,35 +1434,37 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
           }
         }
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        if (
+          !adminApiTariffApplied &&
+          !isFirestoreReadQuotaExceeded() &&
+          nowMs - lastAdminFirestoreTariffRef.current >= 120_000
+        ) {
+          lastAdminFirestoreTariffRef.current = nowMs;
+          fetchTariffConfigFromFirestore()
+            .then(cloudCfg => {
+              if (cloudCfg && isOfficialBaselineSchemaConfig(cloudCfg)) {
+                const sanitized = sanitizeWaterTariffConfig(cloudCfg as unknown as WaterTariffConfig);
+                const cur = getActiveTariffConfig();
+                const cVer = Number(sanitized.version || 0);
+                const curVer = Number(cur?.version || 0);
+                const cTs = new Date(sanitized.updatedAt || 0).getTime();
+                const curTs = new Date(cur?.updatedAt || 0).getTime();
+                if (cVer > curVer || (cVer === curVer && cTs > curTs)) {
+                  saveActiveTariffConfig(sanitized);
+                  setActiveTariff(sanitized);
+                }
+              }
+            })
+            .catch(() => {});
+        }
+      });
 
     if (
       !isFirestoreReadQuotaExceeded() &&
-      (withDelay || nowMs - lastAdminFirestoreTariffRef.current >= 120_000)
-    ) {
-      lastAdminFirestoreTariffRef.current = nowMs;
-      fetchTariffConfigFromFirestore()
-        .then(cloudCfg => {
-          if (cloudCfg && isOfficialBaselineSchemaConfig(cloudCfg)) {
-            const sanitized = sanitizeWaterTariffConfig(cloudCfg as unknown as WaterTariffConfig);
-            const cur = getActiveTariffConfig();
-            const cVer = Number(sanitized.version || 0);
-            const curVer = Number(cur?.version || 0);
-            const cTs = new Date(sanitized.updatedAt || 0).getTime();
-            const curTs = new Date(cur?.updatedAt || 0).getTime();
-            if (cVer > curVer || (cVer === curVer && cTs > curTs)) {
-              saveActiveTariffConfig(sanitized);
-              setActiveTariff(sanitized);
-            }
-          }
-        })
-        .catch(() => {});
-    }
-
-    if (
-      !isFirestoreReadQuotaExceeded() &&
-      (lastAdminFirestoreFallbackRef.current === 0 ||
-        (isFirestoreTransportPaused() && nowMs - lastAdminFirestoreFallbackRef.current >= 180_000))
+      isFirestoreTransportPaused() &&
+      nowMs - lastAdminFirestoreFallbackRef.current >= 300_000
     ) {
       lastAdminFirestoreFallbackRef.current = nowMs;
       fetchAdminCollectionsFallbackFromFirestore()
@@ -1832,7 +1836,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
   };
 
   useEffect(() => {
-    ensureRealtimeFirestoreListeners();
+    ensureRealtimeFirestoreListeners('admin');
     loadAllDataFromStore();
 
     // 1. Instantaneous reactive sync when consumer or other components modify data in same window

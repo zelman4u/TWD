@@ -17,6 +17,7 @@ import { ToastProvider, useToast } from './context/ToastContext';
 import { startGracePeriodScanner, stopGracePeriodScanner } from './services/gracePeriodScannerService';
 import {
   ensureRealtimeFirestoreListeners,
+  stopRealtimeFirestoreListeners,
   fetchAnnouncementsFromFirestore,
   fetchTariffConfigFromFirestore,
 } from './services/firebaseDb';
@@ -65,12 +66,14 @@ function AppContent() {
     // Initial fetch of session and data
     const initializeApp = async () => {
       try {
-        ensureRealtimeFirestoreListeners();
         mockDb.reconcileIssuedAccounts();
         const activeUser = mockDb.getCurrentUser();
         if (activeUser) {
           if (activeUser.email && activeUser.email.toLowerCase() === 'admin@tagoloanwater.gov.ph') {
             activeUser.name = 'Admin';
+          }
+          if (activeUser.role === 'admin') {
+            ensureRealtimeFirestoreListeners(activeUser.role);
           }
           setCurrentUser(activeUser);
           if (activeUser.role === 'admin') {
@@ -83,22 +86,31 @@ function AppContent() {
         }
 
         // Load master list of announcements and sync latest public bulletins + tariff config
+        // Prefer /api/* backend first; only fall back to Firestore if /api/* returned nothing.
         setAnnouncements(mockDb.getAnnouncements());
         apiClient.getAnnouncements({ skipLogging: true })
           .then((res) => {
             if (res?.announcements && Array.isArray(res.announcements) && res.announcements.length > 0) {
               setAnnouncements(mockDb.mergeExternalAnnouncements(res.announcements));
+              return;
             }
+            return fetchAnnouncementsFromFirestore().then((fsAnns) => {
+              if (Array.isArray(fsAnns) && fsAnns.length > 0) {
+                setAnnouncements(mockDb.mergeExternalAnnouncements(fsAnns));
+              }
+            });
           })
-          .catch(() => {});
-        fetchAnnouncementsFromFirestore()
-          .then((fsAnns) => {
-            if (Array.isArray(fsAnns) && fsAnns.length > 0) {
-              setAnnouncements(mockDb.mergeExternalAnnouncements(fsAnns));
-            }
-          })
-          .catch(() => {});
-        const applyRemoteTariff = (cfg: any) => {
+          .catch(() => {
+            fetchAnnouncementsFromFirestore()
+              .then((fsAnns) => {
+                if (Array.isArray(fsAnns) && fsAnns.length > 0) {
+                  setAnnouncements(mockDb.mergeExternalAnnouncements(fsAnns));
+                }
+              })
+              .catch(() => {});
+          });
+
+        const applyRemoteTariff = (cfg: any): boolean => {
           if (cfg && isOfficialBaselineSchemaConfig(cfg)) {
             const sanitized = sanitizeWaterTariffConfig(cfg as WaterTariffConfig);
             const cur = getActiveTariffConfig();
@@ -109,10 +121,21 @@ function AppContent() {
             ) {
               saveActiveTariffConfig(sanitized);
             }
+            return true;
           }
+          return false;
         };
-        apiClient.getTariffConfig({ skipLogging: true }).then((res) => applyRemoteTariff(res?.config)).catch(() => {});
-        fetchTariffConfigFromFirestore().then(applyRemoteTariff).catch(() => {});
+        apiClient.getTariffConfig({ skipLogging: true })
+          .then((res) => {
+            if (!applyRemoteTariff(res?.config)) {
+              return fetchTariffConfigFromFirestore().then((cfg) => {
+                applyRemoteTariff(cfg);
+              });
+            }
+          })
+          .catch(() => {
+            fetchTariffConfigFromFirestore().then(applyRemoteTariff).catch(() => {});
+          });
       } catch (err) {
         console.error("Initialization error:", err);
       } finally {
@@ -169,8 +192,10 @@ function AppContent() {
   const handleLoginSuccess = (user: User) => {
     setCurrentUser(user);
     if (user.role === 'admin') {
+      ensureRealtimeFirestoreListeners(user.role);
       setCurrentPage('admin');
     } else {
+      stopRealtimeFirestoreListeners();
       setCurrentPage('consumer');
     }
     // Refresh announcements
@@ -183,6 +208,7 @@ function AppContent() {
     const loggedOutUser = currentUser;
     showLoading('Signing out of session...', 'Safely terminating portal session and securing records');
     setTimeout(() => {
+      stopRealtimeFirestoreListeners();
       mockDb.setCurrentUser(null);
       setCurrentUser(null);
       setCurrentPage('landing');

@@ -55,6 +55,27 @@ export function markFirestoreTransportPaused(durationMs = 90_000): void {
   disableNetwork(db).catch(() => {});
 }
 
+export function getNextPacificMidnightMs(nowMs: number = Date.now()): number {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Los_Angeles',
+      hour12: false,
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    }).formatToParts(new Date(nowMs));
+    const map = Object.fromEntries(parts.map((p) => [p.type, Number(p.value)]));
+    const hour = Number.isFinite(map.hour) ? map.hour % 24 : 0;
+    const minute = Number.isFinite(map.minute) ? map.minute : 0;
+    const second = Number.isFinite(map.second) ? map.second : 0;
+    const elapsedTodayMs = ((hour * 60 + minute) * 60 + second) * 1000;
+    const msUntilMidnight = 24 * 60 * 60 * 1000 - elapsedTodayMs + 60_000;
+    return nowMs + Math.max(5 * 60 * 1000, Math.min(24 * 60 * 60 * 1000 + 60_000, msUntilMidnight));
+  } catch {
+    return nowMs + 12 * 60 * 60 * 1000;
+  }
+}
+
 export function isSessionQuotaCooldownActive(): boolean {
   try {
     if (typeof window === 'undefined') return false;
@@ -135,9 +156,12 @@ export async function validateFirestoreConnection(): Promise<boolean> {
       code === 'resource-exhausted' ||
       msg.includes('Quota limit exceeded') ||
       msg.includes('Quota exceeded') ||
-      msg.includes('resource-exhausted')
+      msg.includes('resource-exhausted') ||
+      msg.includes('RESOURCE_EXHAUSTED') ||
+      msg.includes('429') ||
+      msg.includes('Too Many Requests')
     ) {
-      const until = String(Date.now() + 30 * 60 * 1000);
+      const until = String(getNextPacificMidnightMs());
       try {
         sessionStorage.setItem(READ_QUOTA_SESSION_KEY, until);
         localStorage.setItem(READ_QUOTA_SESSION_KEY, until);

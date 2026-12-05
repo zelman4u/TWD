@@ -933,36 +933,43 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
         }
       };
 
+      let gotApiBillings = false;
       apiClient
         .getBillings({ accountNumber: validAccUpper }, { skipLogging: true })
         .then(bRes => {
           hasCompletedFirstRemoteBillSyncRef.current = true;
           if (bRes?.success && Array.isArray(bRes.readings) && bRes.readings.length > 0) {
+            gotApiBillings = true;
             mergeRemoteBillsSnapshot(bRes.readings);
           }
         })
         .catch(() => {
           hasCompletedFirstRemoteBillSyncRef.current = true;
-        });
-
-      if (!isFirestoreReadQuotaExceeded() && (!silent || nowMs - lastFirestoreReadingsSyncRef.current >= 90000)) {
-        lastFirestoreReadingsSyncRef.current = nowMs;
-        fetchConsumerReadingsFromFirestore({
-          accountNumber: validAccUpper,
-          meterNumber: recMeterUpper,
         })
-          .then(fsReadings => {
+        .finally(() => {
+          if (
+            !gotApiBillings &&
+            !isFirestoreReadQuotaExceeded() &&
+            (!silent || nowMs - lastFirestoreReadingsSyncRef.current >= 300_000)
+          ) {
+            lastFirestoreReadingsSyncRef.current = nowMs;
+            fetchConsumerReadingsFromFirestore({
+              accountNumber: validAccUpper,
+              meterNumber: recMeterUpper,
+            })
+              .then(fsReadings => {
+                hasCompletedFirestoreReadingsSyncRef.current = true;
+                if (Array.isArray(fsReadings) && fsReadings.length > 0) {
+                  mergeRemoteBillsSnapshot(fsReadings);
+                }
+              })
+              .catch(() => {
+                hasCompletedFirestoreReadingsSyncRef.current = true;
+              });
+          } else {
             hasCompletedFirestoreReadingsSyncRef.current = true;
-            if (Array.isArray(fsReadings) && fsReadings.length > 0) {
-              mergeRemoteBillsSnapshot(fsReadings);
-            }
-          })
-          .catch(() => {
-            hasCompletedFirestoreReadingsSyncRef.current = true;
-          });
-      } else {
-        hasCompletedFirestoreReadingsSyncRef.current = true;
-      }
+          }
+        });
     }
 
     const localInstallations = filterInstallationRequestsForConsumer(
@@ -2329,7 +2336,6 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
     });
     baselineKeysToSeed.forEach((k) => seenLiveNotifKeysRef.current.add(k));
 
-    ensureRealtimeFirestoreListeners();
     loadConsumerInfo();
 
     // 0. Live Cloud Firestore Push Subscription for instant cross-device ID confirmation & bill updates
