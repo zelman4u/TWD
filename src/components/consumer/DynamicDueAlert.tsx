@@ -21,6 +21,7 @@ import {
 import { Consumer, MeterReading } from '../../types';
 import {
   calculateLatePenalty,
+  computeAccountBillIncrementalMap,
   evaluateCanonicalAccountDelinquency,
   getCanonicalBillSettlement,
   getReadingEffectiveBillAmount,
@@ -94,10 +95,18 @@ export const DynamicDueAlert: React.FC<DynamicDueAlertProps> = ({
   const timeDiff = currentDueDateObj.getTime() - now.getTime();
   const remainingDays = Math.ceil(timeDiff / (1000 * 60 * 60 * 24));
 
-  // Overdue calculations strictly across genuinely unsettled overdue bills
+  const incMap = computeAccountBillIncrementalMap(
+    readings,
+    consumerRecord.accountNumber,
+    consumerRecord.consumerType
+  );
+
+  // Overdue calculations strictly across genuinely unsettled overdue bills (non-double-counted)
   const overdueTotalNet = Math.round(
     effectiveOverdueBills.reduce((sum, r) => {
-      return sum + getCanonicalBillSettlement(r, consumerRecord.consumerType).remainingBalance;
+      const inc = incMap.get(String(r.id));
+      const rem = inc ? inc.incrementalRemaining : getCanonicalBillSettlement(r, consumerRecord.consumerType).remainingBalance;
+      return sum + rem;
     }, 0) * 100
   ) / 100;
   const hasOverdue = effectiveOverdueBills.length > 0 && overdueTotalNet > 0.01;
@@ -105,6 +114,9 @@ export const DynamicDueAlert: React.FC<DynamicDueAlertProps> = ({
   const totalPenalties = hasOverdue
     ? Math.round(
         effectiveOverdueBills.reduce((sum, r) => {
+          const inc = incMap.get(String(r.id));
+          const rem = inc ? inc.incrementalRemaining : getCanonicalBillSettlement(r, consumerRecord.consumerType).remainingBalance;
+          if (rem <= 0.01) return sum;
           const basicAmt = getReadingEffectiveBillAmount(
             r,
             consumerRecord.consumerType === 'Commercial' ? 'Commercial' : 'Residential'
@@ -198,8 +210,24 @@ export const DynamicDueAlert: React.FC<DynamicDueAlertProps> = ({
   if (alertTier === 'partial_halt') {
     const activeTargetBill = effectiveOverdueBills.length > 0 ? effectiveOverdueBills[0] : latestReading;
     const activeSettlement = getCanonicalBillSettlement(activeTargetBill, consumerRecord.consumerType);
-    const activeRemaining = overdueTotalNet > 0 ? overdueTotalNet : netLatestDue;
-    const activePaid = activeSettlement.paidAmount || (consumerRecord.outstandingBalance ? Math.max(0, activeSettlement.grossTotal - activeRemaining) : 0);
+    const activeTargetInc = incMap.get(String(activeTargetBill.id));
+    const activeRemaining =
+      overdueTotalNet > 0
+        ? overdueTotalNet
+        : (activeTargetInc ? activeTargetInc.incrementalRemaining : netLatestDue);
+    const partialTargetBills = effectiveOverdueBills.length > 0 ? effectiveOverdueBills : [activeTargetBill];
+    const activeTotalGross = Math.round(
+      partialTargetBills.reduce((sum, b) => {
+        const bInc = incMap.get(String(b.id));
+        return sum + (bInc ? bInc.ownCycleGross : getCanonicalBillSettlement(b, consumerRecord.consumerType).grossTotal);
+      }, 0) * 100
+    ) / 100;
+    const activePaid = Math.round(
+      partialTargetBills.reduce((sum, b) => {
+        const bInc = incMap.get(String(b.id));
+        return sum + (bInc ? bInc.paidCredited : getCanonicalBillSettlement(b, consumerRecord.consumerType).paidAmount);
+      }, 0) * 100
+    ) / 100 || activeSettlement.paidAmount;
 
     return (
       <div
@@ -228,7 +256,7 @@ export const DynamicDueAlert: React.FC<DynamicDueAlertProps> = ({
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1">
               <div className="bg-slate-950/75 border border-slate-800 rounded-xl px-3.5 py-2.5">
                 <span className="text-slate-400 text-xs block">Total Assessment</span>
-                <span className="font-mono tabular-nums font-bold text-white text-sm">₱{activeSettlement.grossTotal.toFixed(2)}</span>
+                <span className="font-mono tabular-nums font-bold text-white text-sm">₱{activeTotalGross.toFixed(2)}</span>
               </div>
               <div className="bg-slate-950/75 border border-slate-800 rounded-xl px-3.5 py-2.5">
                 <span className="text-slate-400 text-xs block">Amount Credited</span>
@@ -308,7 +336,8 @@ export const DynamicDueAlert: React.FC<DynamicDueAlertProps> = ({
 
             <div className="flex flex-wrap items-center gap-2 pt-0.5">
               {effectiveOverdueBills.slice(0, 3).map((b, idx) => {
-                const bNet = getCanonicalBillSettlement(b, consumerRecord.consumerType).remainingBalance;
+                const bInc = incMap.get(String(b.id));
+                const bNet = bInc ? bInc.incrementalRemaining : getCanonicalBillSettlement(b, consumerRecord.consumerType).remainingBalance;
                 return (
                   <div
                     key={`overdue-pill-${b.id || idx}`}

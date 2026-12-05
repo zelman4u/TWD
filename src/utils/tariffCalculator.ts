@@ -439,6 +439,11 @@ export function getReadingTotalAssessment(
     !hasOfficialLock &&
     (reading.appliedTariffVersion === undefined || reading.appliedTariffVersion <= 1);
 
+  const effectiveTariffForCharges =
+    reading.appliedTariffVersion !== undefined && reading.appliedTariffVersion > 1
+      ? getActiveTariffConfig()
+      : DEFAULT_TARIFF_CONFIG;
+
   const basicCharge = getReadingEffectiveBillAmount(reading, cls);
   const franchiseTax =
     !isLegacyUnpaid &&
@@ -446,7 +451,7 @@ export function getReadingTotalAssessment(
     !Number.isNaN(reading.franchiseTax) &&
     reading.franchiseTax >= 0
       ? Math.round(reading.franchiseTax * 100) / 100
-      : calculateFranchiseTax(basicCharge);
+      : calculateFranchiseTax(basicCharge, effectiveTariffForCharges);
   const arrears =
     typeof reading.arrears === 'number' && !Number.isNaN(reading.arrears)
       ? Math.max(0, Math.round(reading.arrears * 100) / 100)
@@ -469,7 +474,7 @@ export function getReadingTotalAssessment(
   const penaltyAmount =
     !isLegacyUnpaid && typeof reading.penaltyAmount === 'number' && !Number.isNaN(reading.penaltyAmount)
       ? Math.round(reading.penaltyAmount * 100) / 100
-      : calculateLatePenalty(basicCharge);
+      : calculateLatePenalty(basicCharge, effectiveTariffForCharges);
   const amountAfterDueDate =
     !isLegacyUnpaid &&
     typeof reading.amountAfterDueDate === 'number' &&
@@ -698,17 +703,15 @@ export function normalizeReadingToOfficialBaseline<
     reading.billAmount > 0;
 
   const activeCfg = getActiveTariffConfig();
+  const effectiveCfg =
+    reading.appliedTariffVersion && reading.appliedTariffVersion > 1 ? activeCfg : DEFAULT_TARIFF_CONFIG;
   const basic = hasLockedBill
     ? Math.round(reading.billAmount! * 100) / 100
-    : calculateWaterTariff(
-        m3,
-        cls,
-        reading.appliedTariffVersion && reading.appliedTariffVersion > 1 ? activeCfg : DEFAULT_TARIFF_CONFIG
-      );
+    : calculateWaterTariff(m3, cls, effectiveCfg);
   const fTax =
     hasLockedBill && typeof reading.franchiseTax === 'number' && !Number.isNaN(reading.franchiseTax)
       ? Math.round(reading.franchiseTax * 100) / 100
-      : calculateFranchiseTax(basic, DEFAULT_TARIFF_CONFIG);
+      : calculateFranchiseTax(basic, effectiveCfg);
   const arr = Math.max(0, Math.round((Number(reading.arrears) || 0) * 100) / 100);
   const canonicalTotal = Math.round((basic + fTax + arr) * 100) / 100;
   const total =
@@ -722,7 +725,7 @@ export function normalizeReadingToOfficialBaseline<
   const pen =
     hasLockedBill && typeof reading.penaltyAmount === 'number' && !Number.isNaN(reading.penaltyAmount)
       ? Math.round(reading.penaltyAmount * 100) / 100
-      : calculateLatePenalty(basic, DEFAULT_TARIFF_CONFIG);
+      : calculateLatePenalty(basic, effectiveCfg);
   const afterDue = Math.round((total + pen) * 100) / 100;
   const rawPaid = Math.max(0, Math.round((Number(reading.paidAmount) || 0) * 100) / 100);
   const isZeroBalance = total <= 0.01;
@@ -1019,6 +1022,30 @@ function parseCalendarDate(value?: string | null): Date | null {
   }
   const parsed = new Date(trimmed);
   return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+/**
+ * Parses a calendar date string (e.g. "YYYY-MM-DD") to the end of that local calendar day (23:59:59.999)
+ * so extension deadlines never expire early due to UTC midnight offsets.
+ */
+export function parseLocalDateEndOfDayMs(value?: string | null): number {
+  const d = parseCalendarDate(value);
+  if (!d) return 0;
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate(), 23, 59, 59, 999).getTime();
+}
+
+/**
+ * Authoritative extension check: requires explicit Admin approval (`extensionStatus === 'approved'`)
+ * and a valid non-expired `extensionGrantedUntil` local calendar date.
+ */
+export function isConsumerExtensionActive(
+  consumer?: { extensionStatus?: string; extensionGrantedUntil?: string } | null,
+  referenceNowMs: number = Date.now()
+): boolean {
+  if (!consumer) return false;
+  if (consumer.extensionStatus !== 'approved') return false;
+  const deadlineMs = parseLocalDateEndOfDayMs(consumer.extensionGrantedUntil);
+  return deadlineMs > 0 && deadlineMs >= referenceNowMs;
 }
 
 /**
@@ -1369,12 +1396,12 @@ export function evaluateCanonicalAccountDelinquency<
  * 2. Unpaid balances from previous billing periods correctly carry forward into subsequent bills as 'Arrears'.
  * 3. Total amounts and remaining balances reconcile cleanly without data duplication or loss.
  */
-export function sanitizeMultiBillDuplicateArrears<T extends Record<string, any>>(readings: T[]): T[] {
+export function sanitizeMultiBillDuplicateArrears<T>(readings: T[]): T[] {
   if (!Array.isArray(readings) || readings.length <= 1) return readings;
 
-  const issuedByAccount = new Map<string, T[]>();
-  for (const r of readings) {
-    if (!r || r.status === 'cancelled' || !isOfficialBillIssued(r as any)) continue;
+  const issuedByAccount = new Map<string, any[]>();
+  for (const r of readings as any[]) {
+    if (!r || r.status === 'cancelled' || !isOfficialBillIssued(r)) continue;
     const acc = String(r.accountNumber || '').replace(/^#/, '').trim().toUpperCase();
     if (!acc) continue;
     const bucket = issuedByAccount.get(acc) || [];
@@ -1399,44 +1426,58 @@ export function sanitizeMultiBillDuplicateArrears<T extends Record<string, any>>
         item.classification === 'Commercial' || item.classification === 'COMM'
           ? 'Commercial'
           : 'Residential';
+      const effectiveCfg =
+        item.appliedTariffVersion && Number(item.appliedTariffVersion) > 1
+          ? getActiveTariffConfig()
+          : DEFAULT_TARIFF_CONFIG;
       const basic = getReadingEffectiveBillAmount(item as any, cls);
       const fTax =
         typeof item.franchiseTax === 'number' && !Number.isNaN(item.franchiseTax)
           ? Math.round(item.franchiseTax * 100) / 100
-          : calculateFranchiseTax(basic);
+          : calculateFranchiseTax(basic, effectiveCfg);
 
       const paidSoFar = Math.max(0, Math.round((Number(item.paidAmount) || 0) * 100) / 100);
 
-      // For bill i, compute the unpaid legacy balance from prior bills (0 .. i-1)
+      // For bill i, compute unpaid balance from prior bills (0 .. i-1) plus any pre-ledger opening excess
       let priorUnpaidArrears = 0;
+      let priorOwnGrossSum = 0;
       if (i > 0) {
-        // Look at previous bills to calculate carried forward arrears
         for (let j = 0; j < i; j++) {
           const prior = adjustedById.get(String(chronological[j].id)) || chronological[j];
           const priorSettlement = getCanonicalBillSettlement(prior, prior.classification || cls);
+          const priorOwnGross =
+            j === 0
+              ? Math.round((priorSettlement.basicCharge + priorSettlement.franchiseTax + priorSettlement.arrears) * 100) / 100
+              : Math.round((priorSettlement.basicCharge + priorSettlement.franchiseTax) * 100) / 100;
+          priorOwnGrossSum += priorOwnGross;
           if (!priorSettlement.isCleared && priorSettlement.remainingBalance > 0) {
-            // Take the cycle remaining balance of the prior bill
-            const priorCycle = Math.round((priorSettlement.basicCharge + priorSettlement.franchiseTax) * 100) / 100;
+            const priorCycle = Math.round((priorSettlement.basicCharge + priorSettlement.franchiseTax + (j === 0 ? priorSettlement.arrears : 0)) * 100) / 100;
             const priorCycleRem = Math.max(0, Math.round((priorCycle - priorSettlement.paidAmount) * 100) / 100);
             priorUnpaidArrears += priorCycleRem;
           }
         }
       }
 
-      // Preserve explicitly recorded arrears or use computed prior unpaid arrears
-      const effectiveArrears = item.arrears !== undefined && Number(item.arrears) > 0
-        ? Math.round(Number(item.arrears) * 100) / 100
-        : Math.round(priorUnpaidArrears * 100) / 100;
+      const rawRecordedArrears = Math.max(0, Math.round((Number(item.arrears) || 0) * 100) / 100);
+      const excessOpeningArrears = i === 0 ? rawRecordedArrears : Math.max(0, Math.round((rawRecordedArrears - priorOwnGrossSum) * 100) / 100);
+      // Preserve locked paid snapshots verbatim; for unpaid/partial bills, dynamically sync carried arrears from prior unpaid cycles
+      const isAlreadySettled = item.paymentStatus === 'paid';
+      const effectiveArrears =
+        i === 0
+          ? rawRecordedArrears
+          : isAlreadySettled
+            ? rawRecordedArrears
+            : Math.round((priorUnpaidArrears + excessOpeningArrears) * 100) / 100;
 
       const grossTotal = Math.round((basic + fTax + effectiveArrears) * 100) / 100;
       const isZeroBalance = grossTotal <= 0.01;
       const isNowCleared =
-        item.paymentStatus === 'paid' || isZeroBalance || grossTotal - paidSoFar <= 0.01;
+        isAlreadySettled || isZeroBalance || grossTotal - paidSoFar <= 0.01;
       const rem = isNowCleared ? 0 : Math.max(0, Math.round((grossTotal - paidSoFar) * 100) / 100);
       const pen =
         typeof item.penaltyAmount === 'number' && !Number.isNaN(item.penaltyAmount)
           ? Math.round(item.penaltyAmount * 100) / 100
-          : calculateLatePenalty(basic);
+          : calculateLatePenalty(basic, effectiveCfg);
 
       adjustedById.set(String(item.id), {
         ...item,
@@ -1449,18 +1490,115 @@ export function sanitizeMultiBillDuplicateArrears<T extends Record<string, any>>
         remainingBalance: rem,
         paymentStatus: isNowCleared ? 'paid' : paidSoFar > 0 ? 'partial' : item.paymentStatus || 'unpaid',
         ...(isNowCleared ? { isDisconnectionNoticeIssued: false } : {}),
-      });
+      } as T);
     }
   });
 
   if (adjustedById.size === 0) return readings;
-  return readings.map((r) => (r && r.id && adjustedById.has(String(r.id)) ? adjustedById.get(String(r.id))! : r));
+  return readings.map((r: any) => (r && r.id && adjustedById.has(String(r.id)) ? adjustedById.get(String(r.id))! : r));
+}
+
+export interface AccountBillIncrementalBreakdown {
+  ownCycleGross: number;
+  paidCredited: number;
+  incrementalRemaining: number;
 }
 
 /**
- * Computes exact total unsettled balance across an account's bills without double-counting.
- * When the latest bill carries forward previous unpaid balances as 'Arrears',
- * its remaining balance represents the cumulative total balance.
+ * Computes per-bill non-overlapping incremental obligations & remaining balances for a single account
+ * so multi-bill accounts NEVER double-count carried `arrears` and NEVER drop opening legacy `arrears`.
+ */
+export function computeAccountBillIncrementalMap(
+  readings: any[],
+  accountNumber: string,
+  fallbackClassification: 'Residential' | 'Commercial' | string = 'Residential'
+): Map<string, AccountBillIncrementalBreakdown> {
+  const result = new Map<string, AccountBillIncrementalBreakdown>();
+  if (!Array.isArray(readings) || !accountNumber) return result;
+  const cleanTargetAcc = String(accountNumber).replace(/^#/, '').trim().toUpperCase();
+  if (!cleanTargetAcc) return result;
+
+  const chronological = readings
+    .filter(r => {
+      if (!r || r.status === 'cancelled' || !isOfficialBillIssued(r)) return false;
+      const rAcc = String(r.accountNumber || '').replace(/^#/, '').trim().toUpperCase();
+      return rAcc === cleanTargetAcc;
+    })
+    .sort((a, b) => {
+      const diff =
+        new Date(a.readingDate || a.billingIssuedAt || 0).getTime() -
+        new Date(b.readingDate || b.billingIssuedAt || 0).getTime();
+      if (diff !== 0) return diff;
+      return String(a.id || '').localeCompare(String(b.id || ''));
+    });
+
+  if (chronological.length === 0) return result;
+
+  const items = chronological.map((bill, idx) => {
+    const st = getCanonicalBillSettlement(bill, bill.classification || fallbackClassification);
+    const cycleBase = Math.round((st.basicCharge + st.franchiseTax) * 100) / 100;
+    return {
+      id: String(bill.id || idx),
+      st,
+      cycleBase,
+      rawArrears: st.arrears,
+      ownGross: 0,
+      remaining: 0,
+      paidRaw: st.isCleared ? Math.max(st.paidAmount, st.grossTotal) : st.paidAmount,
+    };
+  });
+
+  let cumulativeOwnGross = 0;
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const excessOpening =
+      i === 0 ? it.rawArrears : Math.max(0, Math.round((it.rawArrears - cumulativeOwnGross) * 100) / 100);
+    it.ownGross = Math.round((it.cycleBase + excessOpening) * 100) / 100;
+    cumulativeOwnGross = Math.round((cumulativeOwnGross + it.ownGross) * 100) / 100;
+  }
+
+  // First credit each bill's own payments against its own incremental obligation; track overflow payments
+  let overflowPool = 0;
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (it.st.isCleared && it.paidRaw >= it.ownGross) {
+      it.remaining = 0;
+      overflowPool = Math.round((overflowPool + Math.max(0, it.paidRaw - it.ownGross)) * 100) / 100;
+    } else if (it.paidRaw >= it.ownGross) {
+      it.remaining = 0;
+      overflowPool = Math.round((overflowPool + (it.paidRaw - it.ownGross)) * 100) / 100;
+    } else {
+      it.remaining = Math.max(0, Math.round((it.ownGross - it.paidRaw) * 100) / 100);
+    }
+  }
+
+  // Apply overflow payments (e.g. a single payment on a newer bill that included carried arrears) oldest-first
+  if (overflowPool > 0.009) {
+    for (let i = 0; i < items.length && overflowPool > 0.009; i++) {
+      const it = items[i];
+      if (it.remaining <= 0) continue;
+      const absorb = Math.min(it.remaining, overflowPool);
+      it.remaining = Math.max(0, Math.round((it.remaining - absorb) * 100) / 100);
+      overflowPool = Math.max(0, Math.round((overflowPool - absorb) * 100) / 100);
+    }
+  }
+
+  for (const it of items) {
+    const rem = it.remaining <= 0.01 ? 0 : it.remaining;
+    const paidCredited = Math.max(0, Math.round((it.ownGross - rem) * 100) / 100);
+    result.set(it.id, {
+      ownCycleGross: it.ownGross,
+      paidCredited,
+      incrementalRemaining: rem,
+    });
+  }
+
+  return result;
+}
+
+/**
+ * Computes exact total unsettled balance across an account's bills without double-counting carried arrears
+ * and without dropping opening pre-ledger arrears.
  */
 export function computeAccountOutstandingBalance(
   readings: any[],
@@ -1472,7 +1610,6 @@ export function computeAccountOutstandingBalance(
     ? String(accountNumber).replace(/^#/, '').trim().toUpperCase()
     : '';
 
-  // Filter valid officially issued bills
   const validBills = readings.filter(r => {
     if (!r || r.status === 'cancelled' || !isOfficialBillIssued(r)) return false;
     if (cleanTargetAcc) {
@@ -1484,35 +1621,15 @@ export function computeAccountOutstandingBalance(
 
   if (validBills.length === 0) return 0;
 
-  // If calculating for a specific account:
   if (cleanTargetAcc) {
-    const chronological = [...validBills].sort(
-      (a, b) =>
-        new Date(a.readingDate || a.billingIssuedAt || 0).getTime() -
-        new Date(b.readingDate || b.billingIssuedAt || 0).getTime()
-    );
-
-    const latest = chronological[chronological.length - 1];
-    const latestSettlement = getCanonicalBillSettlement(latest, latest.classification || fallbackClassification);
-
-    // If the latest bill carries forward prior arrears, its remainingBalance encapsulates the entire balance
-    if (latest.arrears !== undefined && Number(latest.arrears) > 0) {
-      return latestSettlement.isCleared ? 0 : latestSettlement.remainingBalance;
-    }
-
-    // Otherwise, sum the cycle remaining balances across all unpaid bills
-    let totalUnsettled = 0;
-    for (const b of chronological) {
-      const settlement = getCanonicalBillSettlement(b, b.classification || fallbackClassification);
-      if (settlement.isCleared) continue;
-      const cycleCharge = Math.round((settlement.basicCharge + settlement.franchiseTax) * 100) / 100;
-      const cycleRem = Math.max(0, Math.round((cycleCharge - settlement.paidAmount) * 100) / 100);
-      totalUnsettled += cycleRem;
-    }
-    return Math.round(totalUnsettled * 100) / 100;
+    const breakdownMap = computeAccountBillIncrementalMap(validBills, cleanTargetAcc, fallbackClassification);
+    let total = 0;
+    breakdownMap.forEach((v) => {
+      total += v.incrementalRemaining;
+    });
+    return Math.round(total * 100) / 100;
   }
 
-  // Across all accounts: group and aggregate per account
   const byAccount = new Map<string, any[]>();
   for (const b of validBills) {
     const acc = String(b.accountNumber || '').replace(/^#/, '').trim().toUpperCase();
@@ -1530,9 +1647,8 @@ export function computeAccountOutstandingBalance(
 }
 
 /**
- * Computes official historical arrears for an account strictly prior to a target reading / cycle.
- * Arrears represent the customer's unpaid balance from previous billing periods.
- * Carries forward until fully paid, without double-counting previous cycles.
+ * Computes official historical arrears for an account strictly prior to a target reading / cycle,
+ * without double-counting previously carried arrears.
  */
 export function computeHistoricalArrearsForReading(
   allReadings: any[],
@@ -1544,7 +1660,6 @@ export function computeHistoricalArrearsForReading(
   if (!Array.isArray(allReadings) || allReadings.length === 0 || !accountNumber) return 0;
   const cleanTargetAcc = String(accountNumber).replace(/^#/, '').trim().toUpperCase();
 
-  // Parse target date/timestamp
   let targetTime = Infinity;
   if (targetReadingDateOrPeriod) {
     const parsed = new Date(targetReadingDateOrPeriod).getTime();
@@ -1556,7 +1671,6 @@ export function computeHistoricalArrearsForReading(
     }
   }
 
-  // Filter bills strictly prior to targetTime
   const priorBills = allReadings
     .filter(r => {
       if (!r || r.status === 'cancelled' || !isOfficialBillIssued(r)) return false;
@@ -1570,34 +1684,10 @@ export function computeHistoricalArrearsForReading(
         return false;
       }
       return true;
-    })
-    .sort(
-      (a, b) =>
-        new Date(a.readingDate || a.billingIssuedAt || 0).getTime() -
-        new Date(b.readingDate || b.billingIssuedAt || 0).getTime()
-    );
+    });
 
   if (priorBills.length === 0) return 0;
-
-  // The latest prior bill, if it already carried forward older arrears, contains the cumulative balance
-  const latestPrior = priorBills[priorBills.length - 1];
-  const latestPriorSettlement = getCanonicalBillSettlement(latestPrior, latestPrior.classification || fallbackClassification);
-  if (latestPrior.arrears !== undefined && Number(latestPrior.arrears) > 0) {
-    return latestPriorSettlement.isCleared ? 0 : latestPriorSettlement.remainingBalance;
-  }
-
-  // Otherwise, sum the cycle remaining balances across all prior unpaid bills
-  let totalArrears = 0;
-  for (const r of priorBills) {
-    const settlement = getCanonicalBillSettlement(r, r.classification || fallbackClassification);
-    if (!settlement.isCleared && settlement.remainingBalance > 0) {
-      const cycleTotal = Math.round((settlement.basicCharge + settlement.franchiseTax) * 100) / 100;
-      const cycleRem = Math.max(0, Math.round((cycleTotal - settlement.paidAmount) * 100) / 100);
-      totalArrears += cycleRem;
-    }
-  }
-
-  return Math.round(totalArrears * 100) / 100;
+  return computeAccountOutstandingBalance(priorBills, cleanTargetAcc, fallbackClassification);
 }
 
 export interface PaymentAllocationResult {
@@ -1614,8 +1704,9 @@ export interface PaymentAllocationResult {
 }
 
 /**
- * Allocates a payment across an account's bills, oldest outstanding bill first.
- * If payment is greater than oldest bill, cascades to the next oldest until payment is exhausted.
+ * Allocates a payment across an account's bills, oldest outstanding bill first, using non-overlapping
+ * per-cycle obligations so carried arrears are NEVER double-charged, and refreshes carried arrears on
+ * remaining unpaid newer bills cleanly.
  */
 export function allocatePaymentOldestFirst(
   allReadings: any[],
@@ -1633,19 +1724,21 @@ export function allocatePaymentOldestFirst(
   const payDateStr = paymentMeta.paymentDate || nowIso.split('T')[0];
   const orNo = paymentMeta.orNumber || `OR-2026-${Math.floor(100000 + Math.random() * 900000)}`;
 
-  // Find all unpaid or partially paid issued bills for this account, sorted oldest to newest
+  const incrementalMap = computeAccountBillIncrementalMap(allReadings, cleanTargetAcc);
+
   const accountBills = allReadings
     .filter((r) => {
       if (!r || r.status === 'cancelled' || !isOfficialBillIssued(r)) return false;
       const rAcc = String(r.accountNumber || '').replace(/^#/, '').trim().toUpperCase();
       if (rAcc !== cleanTargetAcc) return false;
-      const settlement = getCanonicalBillSettlement(r, r.classification);
-      return !settlement.isCleared && settlement.remainingBalance > 0;
+      const inc = incrementalMap.get(String(r.id));
+      return Boolean(inc && inc.incrementalRemaining > 0.01);
     })
     .sort((a, b) => {
       const timeA = new Date(a.readingDate || a.billingIssuedAt || 0).getTime();
       const timeB = new Date(b.readingDate || b.billingIssuedAt || 0).getTime();
-      return timeA - timeB;
+      if (timeA !== timeB) return timeA - timeB;
+      return String(a.id || '').localeCompare(String(b.id || ''));
     });
 
   let remainingCash = Math.max(0, Math.round(paymentAmount * 100) / 100);
@@ -1654,22 +1747,21 @@ export function allocatePaymentOldestFirst(
 
   for (const bill of accountBills) {
     if (remainingCash <= 0) break;
-    const settlement = getCanonicalBillSettlement(bill, bill.classification);
-    const dueOnBill = settlement.remainingBalance;
-    const allocAmount = Math.min(dueOnBill, remainingCash);
+    const inc = incrementalMap.get(String(bill.id))!;
+    const dueOnCycle = inc.incrementalRemaining;
+    const allocAmount = Math.min(dueOnCycle, remainingCash);
 
     remainingCash = Math.max(0, Math.round((remainingCash - allocAmount) * 100) / 100);
 
-    const prevPaid = settlement.paidAmount;
-    const newPaid = Math.round((prevPaid + allocAmount) * 100) / 100;
-    const newRem = Math.max(0, Math.round((settlement.grossTotal - newPaid) * 100) / 100);
-    const newStatus: 'paid' | 'partial' = newRem <= 0.01 ? 'paid' : 'partial';
+    const newPaidOnCycle = Math.round((inc.paidCredited + allocAmount) * 100) / 100;
+    const newRemOnCycle = Math.max(0, Math.round((inc.ownCycleGross - newPaidOnCycle) * 100) / 100);
+    const newStatus: 'paid' | 'partial' = newRemOnCycle <= 0.01 ? 'paid' : 'partial';
 
     const allocRecord = {
       readingId: String(bill.id),
       allocatedAmount: allocAmount,
-      newPaidAmount: newStatus === 'paid' ? settlement.grossTotal : newPaid,
-      newRemainingBalance: newStatus === 'paid' ? 0 : newRem,
+      newPaidAmount: newStatus === 'paid' ? inc.ownCycleGross : newPaidOnCycle,
+      newRemainingBalance: newStatus === 'paid' ? 0 : newRemOnCycle,
       newPaymentStatus: newStatus,
     };
     allocations.push(allocRecord);
@@ -1678,10 +1770,13 @@ export function allocatePaymentOldestFirst(
 
   const totalAllocated = Math.round((paymentAmount - remainingCash) * 100) / 100;
 
-  const updatedReadings = allReadings.map((r) => {
+  const updatedRawReadings = allReadings.map((r) => {
     if (!r || !allocationMap.has(String(r.id))) return r;
     const alloc = allocationMap.get(String(r.id))!;
     const settlement = getCanonicalBillSettlement(r, r.classification);
+    const inc = incrementalMap.get(String(r.id))!;
+    const cycleOnlyGross = inc.ownCycleGross;
+    const extraArrears = Math.max(0, Math.round((cycleOnlyGross - (settlement.basicCharge + settlement.franchiseTax)) * 100) / 100);
     return {
       ...r,
       status: 'verified',
@@ -1689,8 +1784,8 @@ export function allocatePaymentOldestFirst(
       tariffBaselineSchema: OFFICIAL_TARIFF_BASELINE_SCHEMA,
       billAmount: settlement.basicCharge,
       franchiseTax: settlement.franchiseTax,
-      arrears: settlement.arrears,
-      totalAmount: settlement.grossTotal,
+      arrears: extraArrears,
+      totalAmount: cycleOnlyGross,
       paidAmount: alloc.newPaidAmount,
       remainingBalance: alloc.newRemainingBalance,
       paymentStatus: alloc.newPaymentStatus,
@@ -1703,6 +1798,9 @@ export function allocatePaymentOldestFirst(
       penaltyAmount: alloc.newPaymentStatus === 'paid' ? 0 : r.penaltyAmount,
     };
   });
+
+  // Refresh carried arrears & balances cleanly on any remaining unpaid newer bills of this account
+  const updatedReadings = sanitizeMultiBillDuplicateArrears(updatedRawReadings);
 
   return {
     allocations,
@@ -1770,7 +1868,11 @@ function scoreBilledSnapshotDeterministically(s: any): [number, number, number, 
   );
   const cls: 'Residential' | 'Commercial' =
     s.classification === 'Commercial' || s.classification === 'COMM' ? 'Commercial' : 'Residential';
-  const officialBasic = calculateWaterTariff(odo.consumption, cls, DEFAULT_TARIFF_CONFIG);
+  const expectedCfg =
+    s.appliedTariffVersion !== undefined && Number(s.appliedTariffVersion) > 1
+      ? getActiveTariffConfig()
+      : DEFAULT_TARIFF_CONFIG;
+  const officialBasic = calculateWaterTariff(odo.consumption, cls, expectedCfg);
   const hasProof = hasAuthenticPaymentProof(s) ? 1 : 0;
   const isBilled =
     s.isBillingIssued ||

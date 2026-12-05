@@ -308,6 +308,8 @@ export const TariffRateManager: React.FC<TariffRateManagerProps> = ({
         const currentAnns = mockDb.getAnnouncements();
         mockDb.saveAnnouncements([newAnn, ...currentAnns]);
         setAnnouncements((prev) => [newAnn, ...prev.filter((a) => a.id !== newAnn.id)]);
+        apiClient.createAnnouncement(newAnn).catch(() => {});
+        sendRealtimeMessage('ANNOUNCEMENT_PUBLISHED', { announcement: newAnn });
       }
 
       sendRealtimeMessage('tariff:updated', {

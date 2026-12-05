@@ -132,6 +132,9 @@ import {
   fetchTariffConfigFromFirestore,
   fetchAdminCollectionsFallbackFromFirestore,
   isRealIssuedAccountNumber,
+  isFirestoreReadQuotaExceeded,
+  isAccountTerminated,
+  getDeletedMeterNumbers,
   COLLECTIONS
 } from '../services/firebaseDb';
 import { isFirestoreTransportPaused } from '../firebase';
@@ -141,6 +144,7 @@ import {
   calculateWaterTariff,
   calculateFranchiseTax,
   calculateLatePenalty,
+  computeAccountBillIncrementalMap,
   computeAccountOutstandingBalance,
   computeHistoricalArrearsForReading,
   computeDefaultDueDate,
@@ -153,6 +157,7 @@ import {
   isOfficialBaselineSchemaConfig,
   isOfficialBillIssued,
   OFFICIAL_TARIFF_BASELINE_SCHEMA,
+  sanitizeMultiBillDuplicateArrears,
   saveActiveTariffConfig,
   WaterTariffConfig
 } from '../utils/tariffCalculator';
@@ -924,6 +929,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
   const lastAdminRemoteSyncRef = useRef<number>(0);
   const lastAdminReportsSyncRef = useRef<number>(0);
   const lastAdminFirestoreFallbackRef = useRef<number>(0);
+  const lastAdminFirestoreTariffRef = useRef<number>(0);
   const lastPushedBillingsSigRef = useRef<string>('');
   const seenAdminToastKeysRef = useRef<Map<string, number>>(new Map());
 
@@ -1423,26 +1429,32 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
       })
       .catch(() => {});
 
-    fetchTariffConfigFromFirestore()
-      .then(cloudCfg => {
-        if (
-          cloudCfg &&
-          isOfficialBaselineSchemaConfig(cloudCfg) &&
-          (Number(cloudCfg.version || 0) > Number(getActiveTariffConfig().version || 0) ||
-            (Number(cloudCfg.version || 0) === Number(getActiveTariffConfig().version || 0) &&
-              new Date(cloudCfg.updatedAt || 0).getTime() > new Date(getActiveTariffConfig().updatedAt || 0).getTime()))
-        ) {
-          const typedCfg = cloudCfg as unknown as WaterTariffConfig;
-          saveActiveTariffConfig(typedCfg);
-          setActiveTariff(typedCfg);
-        }
-      })
-      .catch(() => {});
+    if (
+      !isFirestoreReadQuotaExceeded() &&
+      (withDelay || nowMs - lastAdminFirestoreTariffRef.current >= 120_000)
+    ) {
+      lastAdminFirestoreTariffRef.current = nowMs;
+      fetchTariffConfigFromFirestore()
+        .then(cloudCfg => {
+          if (
+            cloudCfg &&
+            isOfficialBaselineSchemaConfig(cloudCfg) &&
+            (Number(cloudCfg.version || 0) > Number(getActiveTariffConfig().version || 0) ||
+              (Number(cloudCfg.version || 0) === Number(getActiveTariffConfig().version || 0) &&
+                new Date(cloudCfg.updatedAt || 0).getTime() > new Date(getActiveTariffConfig().updatedAt || 0).getTime()))
+          ) {
+            const typedCfg = cloudCfg as unknown as WaterTariffConfig;
+            saveActiveTariffConfig(typedCfg);
+            setActiveTariff(typedCfg);
+          }
+        })
+        .catch(() => {});
+    }
 
     if (
-      lastAdminFirestoreFallbackRef.current === 0 ||
-      withDelay ||
-      (isFirestoreTransportPaused() && nowMs - lastAdminFirestoreFallbackRef.current >= 60_000)
+      !isFirestoreReadQuotaExceeded() &&
+      (lastAdminFirestoreFallbackRef.current === 0 ||
+        (isFirestoreTransportPaused() && nowMs - lastAdminFirestoreFallbackRef.current >= 180_000))
     ) {
       lastAdminFirestoreFallbackRef.current = nowMs;
       fetchAdminCollectionsFallbackFromFirestore()
@@ -1467,6 +1479,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
             const curC = mockDb.getConsumers();
             let changedC = false;
             fsData.consumers.forEach(fc => {
+              if (isAccountTerminated(fc)) return;
               const fcAcc = String(fc.accountNumber || '').replace(/^#/, '').trim().toUpperCase();
               if (!isRealIssuedAccountNumber(fcAcc)) return;
               const existsC = curC.some(lc => String(lc.accountNumber || '').replace(/^#/, '').trim().toUpperCase() === fcAcc);
@@ -1485,6 +1498,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
             let changedRd = false;
             fsData.readers.forEach(fr => {
               if (!fr.id && !fr.username) return;
+              if (isAccountTerminated(fr)) return;
               const existsRd = curRd.some(lr => (fr.id && lr.id === fr.id) || (fr.username && lr.username === fr.username));
               if (!existsRd) {
                 curRd.push(fr);
@@ -1498,9 +1512,11 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
           }
           if (fsData.meters.length > 0) {
             const curM = mockDb.getMeters();
+            const deletedMetersSet = getDeletedMeterNumbers();
             let changedM = false;
             fsData.meters.forEach(fm => {
               if (!fm.meterNumber) return;
+              if (deletedMetersSet.has(String(fm.meterNumber).trim().toUpperCase())) return;
               const existsM = curM.some(lm => lm.meterNumber?.toUpperCase() === fm.meterNumber.toUpperCase());
               if (!existsM) {
                 curM.push(fm);
@@ -2243,8 +2259,16 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
 
   // Action: Delete / Terminate Consumer Account (Full Erasure & Purge)
   const executeDeleteConsumer = (c: Consumer) => {
-    // Permanent erasure across mockDb, user accounts, meters, and firestore
+    const cleanTargetAcc = String(c.accountNumber || '').replace(/^#/, '').trim().toUpperCase();
+    // Permanent erasure across mockDb, user accounts, meters, readings, and firestore
     mockDb.deleteConsumer(c.accountNumber, c.email, c.linkedUserId, c.name);
+    if (cleanTargetAcc && isRealIssuedAccountNumber(cleanTargetAcc)) {
+      const purgedReadingIds = readings
+        .filter(r => String(r.accountNumber || '').replace(/^#/, '').trim().toUpperCase() === cleanTargetAcc)
+        .map(r => r.id);
+      purgedReadingIds.forEach(id => mockDb.deleteReading(id));
+      setReadings(prev => prev.filter(r => String(r.accountNumber || '').replace(/^#/, '').trim().toUpperCase() !== cleanTargetAcc));
+    }
 
     // Sync deletion with backend API
     const deleteId = c.accountNumber || c.email || c.linkedUserId || '';
@@ -2253,6 +2277,13 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
         method: 'DELETE'
       }).catch(() => {});
     }
+
+    sendRealtimeMessage('CONSUMER_DELETED', {
+      identifier: deleteId,
+      accountNumber: c.accountNumber,
+      email: c.email,
+      linkedUserId: c.linkedUserId,
+    });
 
     if (selectedConsumerModal && (
       (c.accountNumber && selectedConsumerModal.accountNumber === c.accountNumber) ||
@@ -2325,6 +2356,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
       businessType: modalEditConsumerType === 'Commercial' ? modalEditBusinessType : undefined,
       householdInfo: modalEditConsumerType === 'Residential' ? modalEditHouseholdInfo : undefined,
       status: nextEditStatus,
+      profileUpdatedAt: nowStatusIso,
       statusUpdatedAt: nextEditStatus !== selectedConsumerModal.status ? nowStatusIso : (selectedConsumerModal.statusUpdatedAt || nowStatusIso),
       ...(clearNoticeFields ? {
         disconnectionNoticeDate: undefined,
@@ -2336,15 +2368,50 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
     };
 
     const newConsumers = consumers.map(item => {
-      const isTarget = (selectedConsumerModal.accountNumber && item.accountNumber === selectedConsumerModal.accountNumber) ||
-                       (selectedConsumerModal.email && item.email && item.email.toLowerCase() === selectedConsumerModal.email.toLowerCase()) ||
-                       (selectedConsumerModal.linkedUserId && item.linkedUserId === selectedConsumerModal.linkedUserId) ||
-                       (selectedConsumerModal.name && item.name && item.name.toLowerCase() === selectedConsumerModal.name.toLowerCase() && item.barangay === selectedConsumerModal.barangay);
+      const hasStrongKey = Boolean(
+        selectedConsumerModal.accountNumber ||
+        selectedConsumerModal.email ||
+        selectedConsumerModal.linkedUserId
+      );
+      const isTarget =
+        (selectedConsumerModal.accountNumber && item.accountNumber === selectedConsumerModal.accountNumber) ||
+        (selectedConsumerModal.email && item.email && item.email.toLowerCase() === selectedConsumerModal.email.toLowerCase()) ||
+        (selectedConsumerModal.linkedUserId && item.linkedUserId === selectedConsumerModal.linkedUserId) ||
+        (!hasStrongKey &&
+          !item.accountNumber &&
+          !item.email &&
+          !item.linkedUserId &&
+          selectedConsumerModal.name &&
+          item.name &&
+          item.name.toLowerCase() === selectedConsumerModal.name.toLowerCase() &&
+          item.barangay === selectedConsumerModal.barangay);
       return isTarget ? updated : item;
     });
     mockDb.saveConsumers(newConsumers);
     setConsumers(newConsumers);
     setSelectedConsumerModal(updated);
+
+    // Keep linked consumer user login record synced with updated name/email/phone
+    const currentUsersList = mockDb.getUsers();
+    let usersModified = false;
+    const syncedUsersList = currentUsersList.map(u => {
+      if (u.role !== 'consumer') return u;
+      const matchesUser =
+        (updated.linkedUserId && u.id === updated.linkedUserId) ||
+        (selectedConsumerModal.email && u.email && u.email.toLowerCase() === selectedConsumerModal.email.toLowerCase()) ||
+        (updated.accountNumber && u.linkedAccountNumber && u.linkedAccountNumber.toUpperCase() === updated.accountNumber.toUpperCase());
+      if (!matchesUser) return u;
+      usersModified = true;
+      return {
+        ...u,
+        name: updated.name || u.name,
+        email: updated.email || u.email,
+        contactNumber: updated.contactNumber || u.contactNumber,
+      };
+    });
+    if (usersModified) {
+      mockDb.saveUsers(syncedUsersList);
+    }
 
     if (hasIssuedAccount) {
       pushIssuedConsumerToFirestore(updated, undefined, undefined, true).catch(() => {});
@@ -3206,8 +3273,27 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
 
   // Action: Delete Water Meter
   const executeDeleteMeter = (m: WaterMeter) => {
+    const cleanMeterUpper = String(m.meterNumber || '').trim().toUpperCase();
     mockDb.deleteMeter(m.meterNumber);
-    setMeters(prev => prev.filter(item => item.meterNumber !== m.meterNumber));
+    setMeters(prev => prev.filter(item => String(item.meterNumber || '').trim().toUpperCase() !== cleanMeterUpper));
+
+    const updatedConsumers = consumers.map(c =>
+      String(c.meterNumber || '').trim().toUpperCase() === cleanMeterUpper
+        ? { ...c, meterNumber: 'UNASSIGNED' }
+        : c
+    );
+    const affectedConsumers = updatedConsumers.filter((c, i) => c !== consumers[i]);
+    if (affectedConsumers.length > 0) {
+      mockDb.saveConsumers(updatedConsumers);
+      setConsumers(updatedConsumers);
+      apiClient.reconcileConsumers(affectedConsumers).catch(() => {});
+    }
+
+    sendRealtimeMessage('METER_DELETED', {
+      meterNumber: cleanMeterUpper,
+      linkedAccountNumber: m.linkedAccountNumber,
+    });
+
     mockDb.addAuditLog(
       currentUser.id,
       currentUser.name,
@@ -3764,8 +3850,82 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
 
   // Action: Delete / Void Meter Reading
   const executeDeleteReading = (readingId: string) => {
+    const targetReading = readings.find(r => r.id === readingId);
+    const cleanTargetAcc = String(targetReading?.accountNumber || '').replace(/^#/, '').trim().toUpperCase();
     mockDb.deleteReading(readingId);
-    setReadings(prev => prev.filter(r => r.id !== readingId));
+
+    const remainingReadings = readings.filter(r => r.id !== readingId);
+    const sanitizedRemaining = sanitizeMultiBillDuplicateArrears<MeterReading>(remainingReadings);
+    mockDb.saveReadings(sanitizedRemaining);
+    setReadings(sanitizedRemaining);
+
+    if (cleanTargetAcc) {
+      const targetConsumer = consumers.find(
+        c => String(c.accountNumber || '').replace(/^#/, '').trim().toUpperCase() === cleanTargetAcc
+      );
+      if (targetConsumer) {
+        const verifiedAccountReads = sanitizedRemaining
+          .filter(r => String(r.accountNumber || '').replace(/^#/, '').trim().toUpperCase() === cleanTargetAcc && r.status === 'verified')
+          .sort(compareReadingsCanonical);
+        const latestVerified = verifiedAccountReads[0];
+        const newBalance = computeAccountOutstandingBalance(
+          sanitizedRemaining,
+          targetConsumer.accountNumber,
+          targetConsumer.consumerType
+        );
+        const evalAfter = evaluateAccountGracePeriod(
+          { ...targetConsumer, outstandingBalance: newBalance },
+          sanitizedRemaining
+        );
+        const isNotice = targetConsumer.status === 'Disconnection Notice' || (targetConsumer.status as string) === 'disconnection_notice';
+        const shouldRestore = Boolean(isNotice && (newBalance <= 0.5 || !evalAfter.isExceeded));
+        const nowIso = new Date().toISOString();
+        const updatedConsumer: Consumer = {
+          ...targetConsumer,
+          outstandingBalance: newBalance,
+          ...(latestVerified
+            ? {
+                previousReading: latestVerified.previousReading,
+                presentReading: latestVerified.presentReading ?? latestVerified.currentReading,
+                currentReading: latestVerified.currentReading,
+                lastConsumption: latestVerified.consumption,
+                lastReadingDate: latestVerified.readingDate,
+              }
+            : {}),
+          ...(shouldRestore
+            ? {
+                status: 'active' as const,
+                statusUpdatedAt: nowIso,
+                disconnectionNoticeDate: undefined,
+                disconnectionCutoffDate: undefined,
+                blockReason: undefined,
+                gracePeriodOverdueDays: 0,
+                unpaidCyclesCount: 0,
+              }
+            : {}),
+        };
+        const updatedConsumersList = consumers.map(c =>
+          String(c.accountNumber || '').replace(/^#/, '').trim().toUpperCase() === cleanTargetAcc ? updatedConsumer : c
+        );
+        mockDb.saveConsumers(updatedConsumersList);
+        setConsumers(updatedConsumersList);
+
+        const changedBillsToSync = sanitizedRemaining.filter(
+          r => String(r.accountNumber || '').replace(/^#/, '').trim().toUpperCase() === cleanTargetAcc && r.status !== 'cancelled' && isOfficialBillIssued(r)
+        );
+        if (changedBillsToSync.length > 0) {
+          apiClient.reconcileBillings({ readings: changedBillsToSync, accountNumber: targetConsumer.accountNumber }, { skipLogging: true }).catch(() => {});
+        }
+        apiClient.reconcileConsumers([updatedConsumer]).catch(() => {});
+        pushIssuedConsumerToFirestore(updatedConsumer, undefined, undefined, false).catch(() => {});
+      }
+    }
+
+    sendRealtimeMessage('READING_DELETED', {
+      id: readingId,
+      accountNumber: targetReading?.accountNumber,
+    });
+
     mockDb.addAuditLog(
       currentUser.id,
       currentUser.name,
@@ -3803,7 +3963,16 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
 
     const allUsers = mockDb.getUsers();
     const updatedUsers = allUsers.map(u => {
-      if (u.id === reader.id || (reader.username && u.email?.startsWith(reader.username))) {
+      const rEmail = reader.email?.trim().toLowerCase();
+      const rUser = reader.username?.trim().toLowerCase();
+      const uEmail = u.email?.trim().toLowerCase();
+      const uUsername = u.username?.trim().toLowerCase();
+      const isMatch =
+        u.id === reader.id ||
+        (reader.employeeId && u.employeeId === reader.employeeId) ||
+        (rEmail && uEmail && uEmail === rEmail) ||
+        (rUser && ((uUsername && uUsername === rUser) || (uEmail && uEmail === `${rUser}@twd.gov.ph`)));
+      if (isMatch) {
         return { ...u, status: 'active' as const };
       }
       return u;
@@ -3853,7 +4022,16 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
 
     const allUsers = mockDb.getUsers();
     const updatedUsers = allUsers.map(u => {
-      if (u.id === reader.id || (reader.username && u.email?.startsWith(reader.username))) {
+      const rEmail = reader.email?.trim().toLowerCase();
+      const rUser = reader.username?.trim().toLowerCase();
+      const uEmail = u.email?.trim().toLowerCase();
+      const uUsername = u.username?.trim().toLowerCase();
+      const isMatch =
+        u.id === reader.id ||
+        (reader.employeeId && u.employeeId === reader.employeeId) ||
+        (rEmail && uEmail && uEmail === rEmail) ||
+        (rUser && ((uUsername && uUsername === rUser) || (uEmail && uEmail === `${rUser}@twd.gov.ph`)));
+      if (isMatch) {
         return { ...u, status: nextStatus };
       }
       return u;
@@ -3908,7 +4086,16 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
     // Sync user account
     const allUsers = mockDb.getUsers();
     const updatedUsers = allUsers.map(u => {
-      if (u.id === normalizedReaderPayload.id || (normalizedReaderPayload.username && u.email?.startsWith(normalizedReaderPayload.username))) {
+      const rEmail = normalizedReaderPayload.email?.trim().toLowerCase();
+      const rUser = normalizedReaderPayload.username?.trim().toLowerCase();
+      const uEmail = u.email?.trim().toLowerCase();
+      const uUsername = u.username?.trim().toLowerCase();
+      const isMatch =
+        u.id === normalizedReaderPayload.id ||
+        (normalizedReaderPayload.employeeId && u.employeeId === normalizedReaderPayload.employeeId) ||
+        (rEmail && uEmail && uEmail === rEmail) ||
+        (rUser && ((uUsername && uUsername === rUser) || (uEmail && uEmail === `${rUser}@twd.gov.ph`)));
+      if (isMatch) {
         return {
           ...u,
           name: normalizedReaderPayload.name,
@@ -4210,19 +4397,22 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
       apiClient.approveReadingBatch(targetIdList, currentUser.name).catch(() => {});
     }
 
-    const updatedReadings = workingReadings
-      .map(r => (targetIds.has(r.id) ? issuedMap.get(r.id) || r : r))
-      .sort(compareReadingsCanonical);
+    const updatedReadings = sanitizeMultiBillDuplicateArrears(
+      workingReadings
+        .map(r => (targetIds.has(r.id) ? issuedMap.get(r.id) || r : r))
+        .sort(compareReadingsCanonical)
+    );
 
     mockDb.saveReadings(updatedReadings);
     setReadings(updatedReadings);
 
-    // Recalculate consumer outstandingBalance AND roll forward Previous/Present/Current meter baselines
+    // Recalculate consumer outstandingBalance AND roll forward Previous/Present/Current meter baselines chronologically
     const affectedAccounts = new Set(
       Array.from(issuedMap.values())
         .map(b => (b.accountNumber || '').replace(/^#/, '').trim().toLowerCase())
         .filter(Boolean)
     );
+    const syncedChangedConsumers: Consumer[] = [];
     const updatedConsumers = consumers.map(c => {
       const cAcct = (c.accountNumber || '').replace(/^#/, '').trim().toLowerCase();
       if (!affectedAccounts.has(cAcct)) return c;
@@ -4234,7 +4424,11 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
       const isNotice = c.status === 'Disconnection Notice' || (c.status as string) === 'disconnection_notice';
       const evalRes = isNotice ? evaluateAccountGracePeriod(c, updatedReadings) : null;
       const shouldRestore = Boolean(isNotice && (newArrears <= 0.5 || (evalRes && !evalRes.isExceeded)));
-      return {
+      const shouldAdvanceBaseline = Boolean(
+        latestVerified &&
+        (!c.lastReadingDate || !latestVerified.readingDate || latestVerified.readingDate >= c.lastReadingDate)
+      );
+      const nextConsumer: Consumer = {
         ...c,
         outstandingBalance: newArrears,
         ...(shouldRestore ? {
@@ -4246,17 +4440,27 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
           gracePeriodOverdueDays: 0,
           unpaidCyclesCount: 0,
         } : {}),
-        previousReading: latestVerified ? latestVerified.previousReading : c.previousReading,
-        presentReading: latestVerified ? (latestVerified.presentReading ?? latestVerified.currentReading) : c.presentReading,
-        currentReading: latestVerified ? latestVerified.currentReading : c.currentReading,
-        lastConsumption: latestVerified ? latestVerified.consumption : c.lastConsumption,
-        lastReadingDate: latestVerified ? latestVerified.readingDate : c.lastReadingDate,
+        ...(shouldAdvanceBaseline && latestVerified ? {
+          previousReading: latestVerified.previousReading,
+          presentReading: latestVerified.presentReading ?? latestVerified.currentReading,
+          currentReading: latestVerified.currentReading,
+          lastConsumption: latestVerified.consumption,
+          lastReadingDate: latestVerified.readingDate,
+        } : {}),
       };
+      syncedChangedConsumers.push(nextConsumer);
+      return nextConsumer;
     });
     mockDb.saveConsumers(updatedConsumers);
     setConsumers(updatedConsumers);
+    if (syncedChangedConsumers.length > 0) {
+      apiClient.reconcileConsumers(syncedChangedConsumers).catch(() => {});
+      syncedChangedConsumers.filter(sc => sc.status === 'active').forEach(sc => {
+        pushIssuedConsumerToFirestore(sc, undefined, undefined, false).catch(() => {});
+      });
+    }
 
-    // Also advance WaterMeter.lastReadingValue so next meter reader inspection always starts from the approved dial index
+    // Also advance WaterMeter.lastReadingValue chronologically so next meter reader inspection starts from latest approved dial
     let metersChanged = false;
     const updatedMeters = meters.map(m => {
       const mAcct = (m.linkedAccountNumber || '').replace(/^#/, '').trim().toLowerCase();
@@ -4264,7 +4468,11 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
       const matchingCons = updatedConsumers.find(
         c => (c.accountNumber || '').replace(/^#/, '').trim().toLowerCase() === mAcct
       );
-      if (matchingCons && typeof matchingCons.currentReading === 'number') {
+      if (
+        matchingCons &&
+        typeof matchingCons.currentReading === 'number' &&
+        (!m.lastReadingDate || !matchingCons.lastReadingDate || matchingCons.lastReadingDate >= m.lastReadingDate)
+      ) {
         metersChanged = true;
         return {
           ...m,
@@ -4544,35 +4752,60 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
       remainingBalance: totalDue <= 0.01 ? 0 : totalDue,
     };
 
-    const nextReadings = (
-      isPromotingUnissuedReading
+    const nextReadings = sanitizeMultiBillDuplicateArrears<MeterReading>(
+      (isPromotingUnissuedReading
         ? readings.map((r, i) => (i === existingIdx ? finalizedBill : r))
         : [finalizedBill, ...readings]
-    ).sort(compareReadingsCanonical);
+      ).sort(compareReadingsCanonical)
+    );
 
     mockDb.saveReadings(nextReadings);
     setReadings(nextReadings);
 
     const newArrears = computeAccountOutstandingBalance(nextReadings, targetConsumer.accountNumber, cls);
+    const shouldAdvanceCreateBaseline = !targetConsumer.lastReadingDate || readDate >= targetConsumer.lastReadingDate;
+    const isNoticeCreate = targetConsumer.status === 'Disconnection Notice' || (targetConsumer.status as string) === 'disconnection_notice';
+    const evalCreate = isNoticeCreate ? evaluateAccountGracePeriod({ ...targetConsumer, outstandingBalance: newArrears }, nextReadings) : null;
+    const shouldRestoreCreate = Boolean(isNoticeCreate && (newArrears <= 0.5 || (evalCreate && !evalCreate.isExceeded)));
 
     const updatedConsumers = consumers.map(c =>
       c.accountNumber === targetConsumer.accountNumber
         ? {
             ...c,
             outstandingBalance: newArrears,
-            previousReading: prevVal,
-            presentReading: currVal,
-            currentReading: currVal,
-            lastConsumption: usage,
-            lastReadingDate: readDate,
+            ...(shouldRestoreCreate
+              ? {
+                  status: 'active' as const,
+                  statusUpdatedAt: new Date().toISOString(),
+                  disconnectionNoticeDate: undefined,
+                  disconnectionCutoffDate: undefined,
+                  blockReason: undefined,
+                  gracePeriodOverdueDays: 0,
+                  unpaidCyclesCount: 0,
+                }
+              : {}),
+            ...(shouldAdvanceCreateBaseline
+              ? {
+                  previousReading: prevVal,
+                  presentReading: currVal,
+                  currentReading: currVal,
+                  lastConsumption: usage,
+                  lastReadingDate: readDate,
+                }
+              : {}),
           }
         : c
     );
     mockDb.saveConsumers(updatedConsumers);
     setConsumers(updatedConsumers);
+    const updatedTargetCons = updatedConsumers.find(c => c.accountNumber === targetConsumer.accountNumber);
+    if (updatedTargetCons) {
+      apiClient.reconcileConsumers([updatedTargetCons]).catch(() => {});
+    }
 
     const updatedMeters = meters.map(m =>
-      m.linkedAccountNumber === targetConsumer.accountNumber || m.meterNumber === targetConsumer.meterNumber
+      (m.linkedAccountNumber === targetConsumer.accountNumber || m.meterNumber === targetConsumer.meterNumber) &&
+      (!m.lastReadingDate || readDate >= m.lastReadingDate)
         ? {
             ...m,
             lastReadingValue: currVal,
@@ -10594,13 +10827,8 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                               const unpaidIds = unpaidList.map(r => r.id);
                               setSelectedBillIds(unpaidIds);
                               
-                              // Auto calculate exact total due matching Consumer Portal
-                              const exactDue = Math.round(
-                                unpaidList.reduce(
-                                  (acc, r) => acc + getCanonicalBillSettlement(r, r.classification || c.consumerType).remainingBalance,
-                                  0
-                                ) * 100
-                              ) / 100;
+                               // Auto calculate exact non-overlapping total due matching Consumer Portal
+                              const exactDue = computeAccountOutstandingBalance(readings, c.accountNumber, c.consumerType);
 
                               setPaymentAmountPaid(exactDue);
                               setPaymentType('full');
@@ -10647,7 +10875,26 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
 
                 {/* 2. Cashier Payment Processing & Allocation Panel */}
                 <div className="lg:col-span-7 bg-white border border-slate-200 rounded-3xl p-6 shadow-sm space-y-6">
-                  {selectedPaymentAccount ? (
+                  {selectedPaymentAccount ? (() => {
+                    const selectedIncMap = computeAccountBillIncrementalMap(
+                      readings,
+                      selectedPaymentAccount.accountNumber,
+                      selectedPaymentAccount.consumerType
+                    );
+                    const sumSelectedIncrementalDue = (ids: string[]) =>
+                      Math.round(
+                        readings
+                          .filter(x => ids.includes(x.id))
+                          .reduce(
+                            (acc, x) =>
+                              acc +
+                              (selectedIncMap.get(x.id)?.incrementalRemaining ??
+                                getCanonicalBillSettlement(x, x.classification || selectedPaymentAccount.consumerType).remainingBalance),
+                            0
+                          ) * 100
+                      ) / 100;
+
+                    return (
                     <div className="space-y-6">
                       {/* Consumer Details Header */}
                       <div className="flex justify-between items-start border-b border-slate-100 pb-4">
@@ -10688,8 +10935,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                             <button
                               type="button"
                               onClick={() => {
-                                const ids = unbilledForSelected.map(u => u.id);
-                                handleIssueBillings(ids);
+                                handleIssueBillings(unbilledForSelected);
                                 setTimeout(() => {
                                   const latestReads = mockDb.getReadings();
                                   const nowUnpaid = latestReads.filter(
@@ -10746,10 +10992,11 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                               .sort(compareReadingsCanonical)
                               .map((r, bIdx) => {
                                 const st = getCanonicalBillSettlement(r, r.classification || selectedPaymentAccount.consumerType);
-                                const grossTotal = st.grossTotal;
-                                const isOverdue = Boolean(r.dueDate && !Number.isNaN(new Date(r.dueDate).getTime()) && new Date() > new Date(r.dueDate));
-                                const alreadyPaid = st.paidAmount;
-                                const netBalanceDue = st.remainingBalance;
+                                const inc = selectedIncMap.get(r.id);
+                                const grossTotal = inc ? inc.ownCycleGross : st.grossTotal;
+                                const isOverdue = st.isOverdue;
+                                const alreadyPaid = inc ? inc.paidCredited : st.paidAmount;
+                                const netBalanceDue = inc ? inc.incrementalRemaining : st.remainingBalance;
                                 const isChecked = selectedBillIds.includes(r.id);
 
                                 return (
@@ -10769,17 +11016,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                                             : selectedBillIds.filter(id => id !== r.id);
                                           setSelectedBillIds(nextIds);
                                           if (paymentType === 'full') {
-                                            const sel = readings.filter(x => nextIds.includes(x.id));
-                                            const exactDue = sel.reduce(
-                                              (acc, x) =>
-                                                acc +
-                                                getCanonicalBillSettlement(
-                                                  x,
-                                                  x.classification || selectedPaymentAccount.consumerType
-                                                ).remainingBalance,
-                                              0
-                                            );
-                                            setPaymentAmountPaid(Math.round(exactDue * 100) / 100);
+                                            setPaymentAmountPaid(sumSelectedIncrementalDue(nextIds));
                                           }
                                         }}
                                         className="h-4 w-4 text-emerald-600 rounded border-slate-300 focus:ring-emerald-500 cursor-pointer"
@@ -10797,7 +11034,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                                           )}
                                         </div>
                                         <div className="text-[10px] text-slate-500 font-mono mt-0.5">
-                                          Usage: {r.consumption} m³ • Gross Statement: ₱{grossTotal.toFixed(2)}
+                                          Usage: {r.consumption} m³ • Cycle Charge: ₱{grossTotal.toFixed(2)}
                                         </div>
                                       </div>
                                     </div>
@@ -10826,17 +11063,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                                 onClick={() => {
                                   setPaymentType('full');
                                   setAllocationMode('auto');
-                                  const selectedReadings = readings.filter(r => selectedBillIds.includes(r.id));
-                                  const exactDue = selectedReadings.reduce(
-                                    (acc, r) =>
-                                      acc +
-                                      getCanonicalBillSettlement(
-                                        r,
-                                        r.classification || selectedPaymentAccount.consumerType
-                                      ).remainingBalance,
-                                    0
-                                  );
-                                  setPaymentAmountPaid(Math.round(exactDue * 100) / 100);
+                                  setPaymentAmountPaid(sumSelectedIncrementalDue(selectedBillIds));
                                 }}
                                 className={`py-2 rounded-lg text-xs font-bold transition ${
                                   paymentType === 'full' ? 'bg-white text-emerald-800 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
@@ -10925,16 +11152,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                             <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest block">Calculated Cash Change</span>
                             <span className="font-mono font-black text-slate-900 text-lg mt-0.5">
                               ₱{(() => {
-                                const selectedReadings = readings.filter(r => selectedBillIds.includes(r.id));
-                                const totalNetDue = selectedReadings.reduce(
-                                  (acc, r) =>
-                                    acc +
-                                    getCanonicalBillSettlement(
-                                      r,
-                                      r.classification || selectedPaymentAccount.consumerType
-                                    ).remainingBalance,
-                                  0
-                                );
+                                const totalNetDue = sumSelectedIncrementalDue(selectedBillIds);
                                 const change = paymentAmountPaid - totalNetDue;
                                 return change > 0 ? change.toFixed(2) : '0.00';
                               })()}
@@ -10965,10 +11183,11 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
 
                           selectedReadings.forEach(r => {
                             const st = getCanonicalBillSettlement(r, r.classification || selectedPaymentAccount.consumerType);
-                            const grossTotal = st.grossTotal;
+                            const inc = selectedIncMap.get(r.id);
+                            const ownGross = inc ? inc.ownCycleGross : st.grossTotal;
                             const penaltyAmount = r.penaltyAmount || 0;
-                            const alreadyPaid = st.paidAmount;
-                            const netDue = st.remainingBalance;
+                            const alreadyCredited = inc ? inc.paidCredited : st.paidAmount;
+                            const netDue = inc ? inc.incrementalRemaining : st.remainingBalance;
 
                             let alloc = 0;
                             if (allocationMode === 'auto') {
@@ -10978,10 +11197,10 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                               alloc = Math.min(netDue, manualAllocations[r.id] || 0);
                             }
 
-                            const rawPaid = Math.round((alreadyPaid + alloc) * 100) / 100;
-                            const rawRem = Math.max(0, Math.round((grossTotal - rawPaid) * 100) / 100);
+                            const rawPaid = Math.round((alreadyCredited + alloc) * 100) / 100;
+                            const rawRem = Math.max(0, Math.round((ownGross - rawPaid) * 100) / 100);
                             const newStatus: 'paid' | 'partial' = rawRem <= 0.01 ? 'paid' : 'partial';
-                            const newPaid = newStatus === 'paid' ? grossTotal : rawPaid;
+                            const newPaid = newStatus === 'paid' ? ownGross : rawPaid;
                             const newRem = newStatus === 'paid' ? 0 : rawRem;
 
                             allocations[r.id] = {
@@ -10992,7 +11211,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                               basicCharge: st.basicCharge,
                               franchiseTax: st.franchiseTax,
                               arrears: st.arrears,
-                              grossTotal,
+                              grossTotal: st.grossTotal,
                               penaltyAmount
                             };
                           });
@@ -11007,10 +11226,9 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                           const cashChange = Math.max(0, Math.round((paymentAmountPaid - totalApplied) * 100) / 100);
                           const generatedOrNumber = `OR-2026-${Math.floor(100000 + Math.random() * 900000)}`;
                           const paymentDateStr = new Date().toISOString().split('T')[0];
-                          const paidReadingsPayload: MeterReading[] = [];
 
-                          // Atomic Database Update (locks canonical gross assessment across partial/full settlements)
-                          const updatedReadings = readings.map(r => {
+                          // Atomic Database Update followed by canonical multi-bill arrears sanitization
+                          const rawUpdatedReadings = readings.map(r => {
                             if (selectedBillIds.includes(r.id)) {
                               const alloc = allocations[r.id];
                               const updatedRecord: MeterReading = {
@@ -11038,11 +11256,20 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                                 cashierName: currentUser.name,
                                 transactionId: `TXN-CASH-${selectedPaymentAccount.accountNumber}-${Date.now().toString().slice(-5)}`
                               };
-                              paidReadingsPayload.push(updatedRecord);
                               return updatedRecord;
                             }
                             return r;
                           });
+
+                          const updatedReadings = sanitizeMultiBillDuplicateArrears<MeterReading>(rawUpdatedReadings);
+                          const cleanSelAcctUpper = String(selectedPaymentAccount.accountNumber || '').replace(/^#/, '').trim().toUpperCase();
+                          const paidReadingsPayload = updatedReadings.filter(
+                            r =>
+                              selectedBillIds.includes(r.id) ||
+                              (String(r.accountNumber || '').replace(/^#/, '').trim().toUpperCase() === cleanSelAcctUpper &&
+                                r.status !== 'cancelled' &&
+                                isOfficialBillIssued(r))
+                          );
 
                           // Commit atomic updates locally + Firestore + /api/billings/reconcile
                           mockDb.saveReadings(updatedReadings);
@@ -11079,7 +11306,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                             selectedPaymentAccount.status === 'Disconnection Notice' ||
                             (selectedPaymentAccount.status as string) === 'disconnection_notice';
                           const shouldRestoreStatus = Boolean(
-                            isNoticeStatus && (newConsumerArrears <= 0.5 || !evalAfterPay.isExceeded || totalApplied > 0)
+                            isNoticeStatus && (newConsumerArrears <= 0.5 || !evalAfterPay.isExceeded)
                           );
                           const nowPayStatusIso = new Date().toISOString();
 
@@ -11109,6 +11336,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                           setSelectedPaymentAccount(updatedTargetConsumer);
                           setSelectedBillIds(updatedUnpaid.map(r => r.id));
                           setPaymentAmountPaid(newConsumerArrears);
+                          apiClient.reconcileConsumers([updatedTargetConsumer]).catch(() => {});
                           if (shouldRestoreStatus) {
                             pushIssuedConsumerToFirestore(updatedTargetConsumer, undefined, undefined, false).catch(() => {});
                           }
@@ -11210,7 +11438,8 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                         <span>PROCESS CASH PAYMENT & PRINT OFFICIAL RECEIPT (OR)</span>
                       </button>
                     </div>
-                  ) : (
+                    );
+                  })() : (
                     <div className="text-center py-20 space-y-3 text-slate-400">
                       <CreditCard className="h-12 w-12 mx-auto text-slate-300" />
                       <h4 className="text-sm font-bold uppercase text-slate-600">No Consumer Account Selected</h4>
@@ -14315,11 +14544,98 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
                   const reason = cancelBillModal.reason.trim();
                   if (!bill || !reason) return;
 
-                  const updatedReadings = readings.map(r => 
-                    r.id === bill.id ? { ...r, status: 'cancelled' as any } : r
-                  );
+                  const cancelledBill: MeterReading = {
+                    ...bill,
+                    status: 'cancelled' as any,
+                    isDisconnectionNoticeIssued: false,
+                  };
+                  const rawUpdatedReadings = readings.map(r => (r.id === bill.id ? cancelledBill : r));
+                  const updatedReadings = sanitizeMultiBillDuplicateArrears<MeterReading>(rawUpdatedReadings);
                   setReadings(updatedReadings);
                   mockDb.saveReadings(updatedReadings);
+
+                  const cleanBillAcc = String(bill.accountNumber || '').replace(/^#/, '').trim().toUpperCase();
+                  const accountIssuedRemaining = updatedReadings.filter(
+                    r =>
+                      String(r.accountNumber || '').replace(/^#/, '').trim().toUpperCase() === cleanBillAcc &&
+                      r.status !== 'cancelled' &&
+                      isOfficialBillIssued(r)
+                  );
+                  apiClient
+                    .reconcileBillings(
+                      { readings: [cancelledBill, ...accountIssuedRemaining], accountNumber: bill.accountNumber },
+                      { skipLogging: true }
+                    )
+                    .catch(() => {});
+
+                  if (cleanBillAcc) {
+                    const targetConsumer = consumers.find(
+                      c => String(c.accountNumber || '').replace(/^#/, '').trim().toUpperCase() === cleanBillAcc
+                    );
+                    if (targetConsumer) {
+                      const newBalance = computeAccountOutstandingBalance(
+                        updatedReadings,
+                        targetConsumer.accountNumber,
+                        targetConsumer.consumerType
+                      );
+                      const verifiedRemaining = updatedReadings
+                        .filter(
+                          r =>
+                            String(r.accountNumber || '').replace(/^#/, '').trim().toUpperCase() === cleanBillAcc &&
+                            r.status === 'verified'
+                        )
+                        .sort(compareReadingsCanonical);
+                      const latestVerified = verifiedRemaining[0];
+                      const evalAfter = evaluateAccountGracePeriod(
+                        { ...targetConsumer, outstandingBalance: newBalance },
+                        updatedReadings
+                      );
+                      const isNotice =
+                        targetConsumer.status === 'Disconnection Notice' ||
+                        (targetConsumer.status as string) === 'disconnection_notice';
+                      const shouldRestore = Boolean(isNotice && (newBalance <= 0.5 || !evalAfter.isExceeded));
+                      const nowIso = new Date().toISOString();
+                      const updatedConsumer: Consumer = {
+                        ...targetConsumer,
+                        outstandingBalance: newBalance,
+                        ...(latestVerified
+                          ? {
+                              previousReading: latestVerified.previousReading,
+                              presentReading: latestVerified.presentReading ?? latestVerified.currentReading,
+                              currentReading: latestVerified.currentReading,
+                              lastConsumption: latestVerified.consumption,
+                              lastReadingDate: latestVerified.readingDate,
+                            }
+                          : {}),
+                        ...(shouldRestore
+                          ? {
+                              status: 'active' as const,
+                              statusUpdatedAt: nowIso,
+                              disconnectionNoticeDate: undefined,
+                              disconnectionCutoffDate: undefined,
+                              blockReason: undefined,
+                              gracePeriodOverdueDays: 0,
+                              unpaidCyclesCount: 0,
+                            }
+                          : {}),
+                      };
+                      const nextConsumers = consumers.map(c =>
+                        String(c.accountNumber || '').replace(/^#/, '').trim().toUpperCase() === cleanBillAcc
+                          ? updatedConsumer
+                          : c
+                      );
+                      mockDb.saveConsumers(nextConsumers);
+                      setConsumers(nextConsumers);
+                      apiClient.reconcileConsumers([updatedConsumer]).catch(() => {});
+                      pushIssuedConsumerToFirestore(updatedConsumer, undefined, undefined, false).catch(() => {});
+                    }
+                  }
+
+                  sendRealtimeMessage('BILL_CANCELLED', {
+                    reading: cancelledBill,
+                    accountNumber: bill.accountNumber,
+                    reason,
+                  });
 
                   mockDb.addAuditLog(
                     currentUser.id,

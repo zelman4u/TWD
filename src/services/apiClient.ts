@@ -562,6 +562,18 @@ export const apiClient = {
     });
   },
 
+  deleteReading: async (id: string) => {
+    return apiClient.delete<{ success: boolean; message?: string; deletedId?: string }>(
+      `/api/readings/${encodeURIComponent(id)}`
+    );
+  },
+
+  deleteMeter: async (meterNumber: string) => {
+    return apiClient.delete<{ success: boolean; message?: string; deletedMeterNumber?: string }>(
+      `/api/meters/${encodeURIComponent(meterNumber)}`
+    );
+  },
+
   // System Health
   checkHealth: async () => {
     return apiClient.get<{ status: string }>('/api/health', { timeoutMs: 4000, retries: 1, skipLogging: true });

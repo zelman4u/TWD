@@ -19,7 +19,8 @@ import {
   calculateLatePenalty,
   computeDefaultDueDate,
   computeHistoricalArrearsForReading,
-  deriveBillingPeriodFromSchedule
+  deriveBillingPeriodFromSchedule,
+  isOfficialBillIssued,
 } from './utils/tariffCalculator';
 import { 
   initializeFirestoreSeed, 
@@ -31,6 +32,10 @@ import {
   isAccountTerminated,
   addTerminatedAccountKeys,
   removeTerminatedAccountKeys,
+  getDeletedReadingIds,
+  addDeletedReadingId,
+  getDeletedMeterNumbers,
+  addDeletedMeterNumber,
   isRealIssuedAccountNumber,
   normalizeConsumerRecord,
   COLLECTIONS 
@@ -1213,7 +1218,9 @@ function getStored<T>(key: string, initial: T): T {
   const depReadings = key === KEYS.CONSUMERS ? safeStorageGetItem(KEYS.READINGS) : null;
   const depOverrides = key === KEYS.USERS ? safeStorageGetItem('twd_live_v4_password_overrides') : null;
   const depTerminated =
-    key === KEYS.USERS || key === KEYS.READERS ? safeStorageGetItem('twd_live_v4_terminated_accounts') : null;
+    key === KEYS.USERS || key === KEYS.READERS || key === KEYS.CONSUMERS
+      ? safeStorageGetItem('twd_live_v4_terminated_accounts')
+      : null;
 
   const cached = storedReadCache.get(key);
   if (
@@ -1462,13 +1469,13 @@ function getStored<T>(key: string, initial: T): T {
       return saveToReadCache(brgs);
     }
     if (key === KEYS.CONSUMERS) {
-      let cons = parsed as Consumer[];
+      let cons = (parsed as Consumer[]).filter(c => !isAccountTerminated(c));
       const hasMockConsumers = cons.some(c => c.accountNumber === '1001-A' && c.name === 'John Doe');
       if (hasMockConsumers) {
         cons = cons.filter(c => c.accountNumber !== '1001-A' && c.accountNumber !== '1002-B' && c.accountNumber !== '1003-C');
       }
       // Ensure authentic baseline utility consumers exist without reverting issued accounts back to pending
-      let changed = hasMockConsumers;
+      let changed = hasMockConsumers || cons.length !== (parsed as Consumer[]).length;
       let storedUsersList: User[] = [];
       try {
         const rawUsers = safeStorageGetItem(KEYS.USERS);
@@ -1504,6 +1511,7 @@ function getStored<T>(key: string, initial: T): T {
       });
 
       INITIAL_CONSUMERS.forEach(ic => {
+        if (isAccountTerminated(ic)) return;
         const exists = cons.some(c => 
           (ic.accountNumber && c.accountNumber === ic.accountNumber) ||
           (ic.email && c.email && c.email.toLowerCase() === ic.email.toLowerCase()) ||
@@ -1569,13 +1577,7 @@ function getStored<T>(key: string, initial: T): T {
                   r &&
                   r.status !== 'cancelled' &&
                   String(r.accountNumber || '').trim().toUpperCase() === cAccUpper &&
-                  Boolean(
-                    r.isBillingIssued ||
-                      r.billingIssuedAt ||
-                      r.invoiceNumber ||
-                      r.paymentStatus === 'paid' ||
-                      r.paymentStatus === 'partial'
-                  )
+                  isOfficialBillIssued(r)
               );
               if (!hasIssuedBills) return c;
               const exactBal = computeAccountOutstandingBalance(allReads, c.accountNumber, c.consumerType);
@@ -1612,8 +1614,12 @@ function getStored<T>(key: string, initial: T): T {
       return saveToReadCache(cons);
     }
     if (key === KEYS.METERS) {
-      let meters = parsed as WaterMeter[];
+      const deletedMeters = getDeletedMeterNumbers();
+      let meters = (parsed as WaterMeter[]).filter(
+        m => m?.meterNumber && !deletedMeters.has(String(m.meterNumber).trim().toUpperCase())
+      );
       INITIAL_METERS.forEach(im => {
+        if (deletedMeters.has(String(im.meterNumber || '').trim().toUpperCase())) return;
         if (!meters.some(m => m.meterNumber === im.meterNumber)) {
           meters.push(im);
         }
@@ -1626,7 +1632,10 @@ function getStored<T>(key: string, initial: T): T {
       return saveToReadCache(meters);
     }
     if (key === KEYS.READINGS) {
-      let reads = rehydrateValueFromSessionImages(parsed as MeterReading[]);
+      const deletedReads = getDeletedReadingIds();
+      let reads = rehydrateValueFromSessionImages(parsed as MeterReading[]).filter(
+        r => r?.id && !deletedReads.has(String(r.id).trim())
+      );
       const hasMockReads = reads.some(r => r.id.startsWith('R-1001-A') || r.id.startsWith('R-1002-B'));
       if (hasMockReads) {
         reads = reads.filter(r => !r.id.startsWith('R-1001-A') && !r.id.startsWith('R-1002-B'));
@@ -1645,6 +1654,7 @@ function getStored<T>(key: string, initial: T): T {
       });
 
       INITIAL_READINGS.forEach(ir => {
+        if (deletedReads.has(String(ir.id).trim())) return;
         const alreadyExists = reads.some(r => r.id === ir.id || (r.consumerName.trim().toLowerCase() === ir.consumerName.trim().toLowerCase() && r.billingPeriod === ir.billingPeriod));
         if (!alreadyExists) {
           reads.push(ir);
@@ -2138,28 +2148,37 @@ export const mockDb = {
   },
 
   deleteMeter: (meterNumber: string): void => {
+    const cleanMeter = String(meterNumber || '').trim();
+    if (!cleanMeter) return;
+    addDeletedMeterNumber(cleanMeter);
+    const cleanUpper = cleanMeter.toUpperCase();
     const allMeters = getStored<WaterMeter[]>(KEYS.METERS, INITIAL_METERS);
-    const updatedMeters = allMeters.filter(m => m.meterNumber !== meterNumber);
+    const updatedMeters = allMeters.filter(m => String(m.meterNumber || '').trim().toUpperCase() !== cleanUpper);
     setStored(KEYS.METERS, updatedMeters);
 
     // Unlink any consumer linked to this meter
     const allConsumers = getStored<Consumer[]>(KEYS.CONSUMERS, INITIAL_CONSUMERS);
     const updatedConsumers = allConsumers.map(c => {
-      if (c.meterNumber === meterNumber) {
+      if (String(c.meterNumber || '').trim().toUpperCase() === cleanUpper) {
         return { ...c, meterNumber: 'UNASSIGNED' };
       }
       return c;
     });
     setStored(KEYS.CONSUMERS, updatedConsumers);
 
-    deleteDocFromFirestore(COLLECTIONS.METERS, meterNumber);
+    deleteDocFromFirestore(COLLECTIONS.METERS, cleanMeter);
+    safeBackendFetch(`/api/meters/${encodeURIComponent(cleanMeter)}`, { method: 'DELETE' }).catch(() => {});
   },
 
   deleteReading: (readingId: string): void => {
+    const cleanId = String(readingId || '').trim();
+    if (!cleanId) return;
+    addDeletedReadingId(cleanId);
     const allReadings = getStored<MeterReading[]>(KEYS.READINGS, INITIAL_READINGS);
-    const updatedReadings = allReadings.filter(r => r.id !== readingId);
+    const updatedReadings = allReadings.filter(r => String(r.id || '').trim() !== cleanId);
     setStored(KEYS.READINGS, updatedReadings);
-    deleteDocFromFirestore(COLLECTIONS.READINGS, readingId);
+    deleteDocFromFirestore(COLLECTIONS.READINGS, cleanId);
+    safeBackendFetch(`/api/readings/${encodeURIComponent(cleanId)}`, { method: 'DELETE' }).catch(() => {});
   },
 
   deleteAnnouncement: (id: string): void => {
@@ -2243,12 +2262,13 @@ export const mockDb = {
   mergeExternalReadings: (incoming: MeterReading[]): MeterReading[] => {
     const localList = mockDb.getReadings();
     if (!Array.isArray(incoming) || incoming.length === 0) return localList;
+    const deletedReads = getDeletedReadingIds();
     const map = new Map<string, MeterReading>();
     localList.forEach(lr => {
-      if (lr?.id) map.set(lr.id, lr);
+      if (lr?.id && !deletedReads.has(String(lr.id).trim())) map.set(lr.id, lr);
     });
     incoming.forEach(ir => {
-      if (!ir?.id) return;
+      if (!ir?.id || deletedReads.has(String(ir.id).trim())) return;
       const rawAny = ir as any;
       const odo = computeOdometerConsumption(
         ir.previousReading,

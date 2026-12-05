@@ -70,6 +70,8 @@ import {
   mergeReadingRecordCanonical,
   sanitizeMultiBillDuplicateArrears,
   evaluateCanonicalAccountDelinquency,
+  isOfficialBillIssued,
+  isConsumerExtensionActive,
 } from '../utils/tariffCalculator';
 
 export enum OperationType {
@@ -374,15 +376,72 @@ export function isAccountTerminated(account: {
   employeeId?: string;
   username?: string;
   email?: string;
+  accountNumber?: string;
+  linkedUserId?: string;
   name?: string;
 }): boolean {
   const set = getTerminatedAccountKeys();
   if (set.size === 0) return false;
-  // Strictly check unique identifiers (id, employeeId, username, email) — never generic account name
-  const candidates = [account.id, account.employeeId, account.username, account.email].filter(
-    Boolean
-  ) as string[];
+  const cleanAcc = account.accountNumber
+    ? String(account.accountNumber).replace(/^#/, '').trim().toLowerCase()
+    : '';
+  const candidates = [
+    account.id,
+    account.employeeId,
+    account.username,
+    account.email,
+    account.linkedUserId,
+    account.accountNumber,
+    cleanAcc,
+  ].filter(Boolean) as string[];
   return candidates.some((c) => set.has(c.trim().toLowerCase()));
+}
+
+const DELETED_READINGS_KEY = 'twd_live_v4_deleted_readings';
+const DELETED_METERS_KEY = 'twd_live_v4_deleted_meters';
+
+export function getDeletedReadingIds(): Set<string> {
+  try {
+    const raw = localStorage.getItem(DELETED_READINGS_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? new Set(parsed.map((v) => String(v).trim())) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+export function addDeletedReadingId(id: string): void {
+  const clean = String(id || '').trim();
+  if (!clean) return;
+  try {
+    const set = getDeletedReadingIds();
+    set.add(clean);
+    localStorage.setItem(DELETED_READINGS_KEY, JSON.stringify(Array.from(set).slice(-1000)));
+  } catch {}
+}
+
+export function getDeletedMeterNumbers(): Set<string> {
+  try {
+    const raw = localStorage.getItem(DELETED_METERS_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? new Set(parsed.map((v) => String(v).trim().toUpperCase()))
+      : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+export function addDeletedMeterNumber(meterNumber: string): void {
+  const clean = String(meterNumber || '').trim().toUpperCase();
+  if (!clean) return;
+  try {
+    const set = getDeletedMeterNumbers();
+    set.add(clean);
+    localStorage.setItem(DELETED_METERS_KEY, JSON.stringify(Array.from(set).slice(-1000)));
+  } catch {}
 }
 
 function triggerLocalUpdateEvent(key: string) {
@@ -484,15 +543,7 @@ export function isFirestoreWriteQuotaExceeded(): boolean {
 
 export function isFirestoreReadQuotaExceeded(): boolean {
   if (isFirestoreTransportPaused()) return true;
-  if (Date.now() < memoryReadQuotaUntil) return true;
-  if (memoryReadQuotaUntil !== 0) {
-    memoryReadQuotaUntil = 0;
-    try {
-      sessionStorage.removeItem(READ_QUOTA_SESSION_KEY);
-      localStorage.removeItem(READ_QUOTA_SESSION_KEY);
-    } catch {}
-  }
-  return false;
+  return isReadQuotaOnlyExceeded();
 }
 
 export function isFirestoreQuotaExceeded(): boolean {
@@ -506,21 +557,25 @@ export function markFirestoreQuotaExceeded(err?: any, mode: 'write' | 'read' = '
     return;
   }
   const msg = err?.message || String(err || '');
-  const isDailyLimit = msg.includes('Free daily write units') || msg.includes('Free daily read units');
-  const cooldownMs = isDailyLimit ? 30 * 60 * 1000 : 2 * 60 * 1000;
+  const isDailyLimit =
+    msg.includes('Free daily write units') ||
+    msg.includes('Free daily read units') ||
+    msg.includes('429') ||
+    msg.includes('RESOURCE_EXHAUSTED');
+  const cooldownMs = isDailyLimit ? 30 * 60 * 1000 : 5 * 60 * 1000;
   const until = Date.now() + cooldownMs;
 
-  if (mode === 'read' || msg.includes('Free daily read units')) {
-    memoryReadQuotaUntil = until;
+  if (mode === 'read' || msg.includes('Free daily read units') || msg.includes('HTTP 429')) {
+    memoryReadQuotaUntil = Math.max(memoryReadQuotaUntil, until);
     try {
-      sessionStorage.setItem(READ_QUOTA_SESSION_KEY, String(until));
-      localStorage.setItem(READ_QUOTA_SESSION_KEY, String(until));
+      sessionStorage.setItem(READ_QUOTA_SESSION_KEY, String(memoryReadQuotaUntil));
+      localStorage.setItem(READ_QUOTA_SESSION_KEY, String(memoryReadQuotaUntil));
     } catch {}
   } else {
-    memoryWriteQuotaUntil = until;
+    memoryWriteQuotaUntil = Math.max(memoryWriteQuotaUntil, until);
     try {
-      sessionStorage.setItem(WRITE_QUOTA_SESSION_KEY, String(until));
-      localStorage.setItem(WRITE_QUOTA_SESSION_KEY, String(until));
+      sessionStorage.setItem(WRITE_QUOTA_SESSION_KEY, String(memoryWriteQuotaUntil));
+      localStorage.setItem(WRITE_QUOTA_SESSION_KEY, String(memoryWriteQuotaUntil));
     } catch {}
   }
 
@@ -824,7 +879,7 @@ export function startRealtimeFirestoreListeners() {
   try {
     // 1. Live USERS Listener
     const unsubUsers = onSnapshot(
-      collection(db, COLLECTIONS.USERS),
+      query(collection(db, COLLECTIONS.USERS), limit(250)),
       (snapshot) => {
         if (!snapshot.empty) {
           const cloudUsers: User[] = [];
@@ -910,7 +965,7 @@ export function startRealtimeFirestoreListeners() {
         }
       },
       (err) => {
-        if (isQuotaError(err)) markFirestoreQuotaExceeded(err);
+        if (isQuotaError(err)) markFirestoreQuotaExceeded(err, 'read');
         else if (isPermissionDeniedError(err)) {
           try {
             handleFirestoreError(err, OperationType.LIST, COLLECTIONS.USERS);
@@ -922,7 +977,7 @@ export function startRealtimeFirestoreListeners() {
 
     // 2. Live CONSUMERS Listener
     const unsubConsumers = onSnapshot(
-      collection(db, COLLECTIONS.CONSUMERS),
+      query(collection(db, COLLECTIONS.CONSUMERS), limit(400)),
       (snapshot) => {
         if (!snapshot.empty) {
           const cloudConsumers: Consumer[] = [];
@@ -1096,23 +1151,13 @@ export function startRealtimeFirestoreListeners() {
                       r &&
                       r.status !== 'cancelled' &&
                       String(r.accountNumber || '').trim().toUpperCase() === cAccUpper &&
-                      Boolean(
-                        r.isBillingIssued ||
-                          r.billingIssuedAt ||
-                          r.invoiceNumber ||
-                          r.paymentStatus === 'paid' ||
-                          r.paymentStatus === 'partial'
-                      )
+                      isOfficialBillIssued(r)
                   );
                   const expectedUnpaidCycles = Number(c.unpaidCyclesCount || 0);
                   const hasCompleteLedger =
                     accountIssuedBills.length > 0 &&
                     (expectedUnpaidCycles < 2 || accountIssuedBills.length >= expectedUnpaidCycles);
-                  const isExtActive = Boolean(
-                    c.extensionStatus === 'approved' &&
-                      c.extensionGrantedUntil &&
-                      new Date(c.extensionGrantedUntil).getTime() >= new Date().setHours(0, 0, 0, 0)
-                  );
+                  const isExtActive = isConsumerExtensionActive(c);
                   if (accountIssuedBills.length > 0) {
                     const delinq = evaluateCanonicalAccountDelinquency(accountIssuedBills, c, c.consumerType);
                     const exactBal = delinq.outstandingBalance;
@@ -1241,7 +1286,7 @@ export function startRealtimeFirestoreListeners() {
         }
       },
       (err) => {
-        if (isQuotaError(err)) markFirestoreQuotaExceeded(err);
+        if (isQuotaError(err)) markFirestoreQuotaExceeded(err, 'read');
         else if (isPermissionDeniedError(err)) {
           try {
             handleFirestoreError(err, OperationType.LIST, COLLECTIONS.CONSUMERS);
@@ -1253,7 +1298,7 @@ export function startRealtimeFirestoreListeners() {
 
     // 3. Live READERS Listener
     const unsubReaders = onSnapshot(
-      collection(db, COLLECTIONS.READERS),
+      query(collection(db, COLLECTIONS.READERS), limit(100)),
       (snapshot) => {
         if (!snapshot.empty) {
           const cloudReaders: MeterReader[] = [];
@@ -1350,21 +1395,23 @@ export function startRealtimeFirestoreListeners() {
         }
       },
       (err) => {
-        if (isQuotaError(err)) markFirestoreQuotaExceeded(err);
+        if (isQuotaError(err)) markFirestoreQuotaExceeded(err, 'read');
       }
     );
     realtimeUnsubscribes.push(unsubReaders);
 
     // 4. Live METERS Listener (non-destructive merge preserving local meters, serial numbers, and status timestamps)
     const unsubMeters = onSnapshot(
-      collection(db, COLLECTIONS.METERS),
+      query(collection(db, COLLECTIONS.METERS), limit(400)),
       (snapshot) => {
         if (!snapshot.empty) {
+          const deletedMeters = getDeletedMeterNumbers();
           const cloudMeters: WaterMeter[] = [];
           snapshot.forEach((d) => {
             const m = d.data() as WaterMeter;
-            if (m && (m.meterNumber || d.id)) {
-              cloudMeters.push({ ...m, meterNumber: m.meterNumber || d.id });
+            const mNum = String(m?.meterNumber || d.id || '').trim();
+            if (m && mNum && !deletedMeters.has(mNum.toUpperCase())) {
+              cloudMeters.push({ ...m, meterNumber: mNum });
             }
           });
 
@@ -1374,14 +1421,14 @@ export function startRealtimeFirestoreListeners() {
 
           localMeters.forEach((lm) => {
             const key = String(lm?.meterNumber || '').trim().toUpperCase();
-            if (key) {
+            if (key && !deletedMeters.has(key)) {
               meterMap.set(key, ensureMeterSerialNumber(lm));
             }
           });
 
           cloudMeters.forEach((cm) => {
             const key = String(cm?.meterNumber || '').trim().toUpperCase();
-            if (!key) return;
+            if (!key || deletedMeters.has(key)) return;
             const prev = meterMap.get(key);
             if (!prev) {
               meterMap.set(key, ensureMeterSerialNumber(cm));
@@ -1417,25 +1464,31 @@ export function startRealtimeFirestoreListeners() {
         }
       },
       (err) => {
-        if (isQuotaError(err)) markFirestoreQuotaExceeded(err);
+        if (isQuotaError(err)) markFirestoreQuotaExceeded(err, 'read');
       }
     );
     realtimeUnsubscribes.push(unsubMeters);
 
     // 5. Live READINGS Listener
     const unsubReadings = onSnapshot(
-      collection(db, COLLECTIONS.READINGS),
+      query(collection(db, COLLECTIONS.READINGS), limit(600)),
       (snapshot) => {
         if (!snapshot.empty) {
+          const deletedReads = getDeletedReadingIds();
           const cloudReadings: MeterReading[] = [];
-          snapshot.forEach((d) => cloudReadings.push(d.data() as MeterReading));
+          snapshot.forEach((d) => {
+            const r = d.data() as MeterReading;
+            if (r?.id && !deletedReads.has(String(r.id).trim())) {
+              cloudReadings.push(r);
+            }
+          });
 
           const localRaw = safeStorageGetItem(KEYS.READINGS);
           const localReadings: MeterReading[] = localRaw ? rehydrateValueFromSessionImages(JSON.parse(localRaw)) : [];
           const mergedMap = new Map<string, MeterReading>();
 
           localReadings.forEach((lr) => {
-            if (lr?.id) {
+            if (lr?.id && !deletedReads.has(String(lr.id).trim())) {
               const odo = computeOdometerConsumption(
                 lr.previousReading,
                 lr.currentReading ?? lr.presentReading,
@@ -1452,7 +1505,7 @@ export function startRealtimeFirestoreListeners() {
           });
 
           cloudReadings.forEach((cr) => {
-            if (!cr?.id) return;
+            if (!cr?.id || deletedReads.has(String(cr.id).trim())) return;
             const odo = computeOdometerConsumption(
               cr.previousReading,
               cr.currentReading ?? cr.presentReading,
@@ -1492,13 +1545,7 @@ export function startRealtimeFirestoreListeners() {
                       r &&
                       r.status !== 'cancelled' &&
                       String(r.accountNumber || '').trim().toUpperCase() === cAccUpper &&
-                      Boolean(
-                        r.isBillingIssued ||
-                          r.billingIssuedAt ||
-                          r.invoiceNumber ||
-                          r.paymentStatus === 'paid' ||
-                          r.paymentStatus === 'partial'
-                      )
+                      isOfficialBillIssued(r)
                   );
                   if (accountIssuedBills.length === 0) return c;
                   const expectedUnpaidCycles = Number(c.unpaidCyclesCount || 0);
@@ -1506,11 +1553,7 @@ export function startRealtimeFirestoreListeners() {
                   const delinq = evaluateCanonicalAccountDelinquency(accountIssuedBills, c, c.consumerType);
                   const exactBal = delinq.outstandingBalance;
                   const isNotice = c.status === 'Disconnection Notice' || (c.status as string) === 'disconnection_notice';
-                  const isExtActive = Boolean(
-                    c.extensionStatus === 'approved' &&
-                      c.extensionGrantedUntil &&
-                      new Date(c.extensionGrantedUntil).getTime() >= new Date().setHours(0, 0, 0, 0)
-                  );
+                  const isExtActive = isConsumerExtensionActive(c);
                   if (isNotice && hasCompleteLedger && (exactBal <= 0.5 || delinq.hasPartialGoodwill || (!delinq.isGracePeriodNoticeEligible && delinq.overdueBills.length === 0))) {
                     consUpdated = true;
                     return {
@@ -1552,14 +1595,14 @@ export function startRealtimeFirestoreListeners() {
         }
       },
       (err) => {
-        if (isQuotaError(err)) markFirestoreQuotaExceeded(err);
+        if (isQuotaError(err)) markFirestoreQuotaExceeded(err, 'read');
       }
     );
     realtimeUnsubscribes.push(unsubReadings);
 
     // 6. Live ANNOUNCEMENTS Listener (merges cloud + local without wiping newly published local advisories)
     const unsubAnnouncements = onSnapshot(
-      collection(db, COLLECTIONS.ANNOUNCEMENTS),
+      query(collection(db, COLLECTIONS.ANNOUNCEMENTS), limit(100)),
       (snapshot) => {
         if (!snapshot.empty) {
           let deletedIds = new Set<string>();
@@ -1614,7 +1657,7 @@ export function startRealtimeFirestoreListeners() {
 
     // 7. Live BARANGAYS Listener (auto-heals newly added standard barangays like Rosario into cloud & local)
     const unsubBarangays = onSnapshot(
-      collection(db, COLLECTIONS.BARANGAYS),
+      query(collection(db, COLLECTIONS.BARANGAYS), limit(50)),
       (snapshot) => {
         if (!snapshot.empty) {
           const cloudBrgs: Barangay[] = [];
@@ -1671,14 +1714,14 @@ export function startRealtimeFirestoreListeners() {
         }
       },
       (err) => {
-        if (isQuotaError(err)) markFirestoreQuotaExceeded(err);
+        if (isQuotaError(err)) markFirestoreQuotaExceeded(err, 'read');
       }
     );
     realtimeUnsubscribes.push(unsubBarangays);
 
     // 8. Live NOTIFICATIONS Listener (merges & deduplicates cloud + local without loop triggers)
     const unsubNotifs = onSnapshot(
-      collection(db, COLLECTIONS.NOTIFICATIONS),
+      query(collection(db, COLLECTIONS.NOTIFICATIONS), limit(250)),
       (snapshot) => {
         if (!snapshot.empty) {
           const cloudNotifs: ConsumerNotification[] = [];
@@ -1696,7 +1739,7 @@ export function startRealtimeFirestoreListeners() {
         }
       },
       (err) => {
-        if (isQuotaError(err)) markFirestoreQuotaExceeded(err);
+        if (isQuotaError(err)) markFirestoreQuotaExceeded(err, 'read');
         else if (isPermissionDeniedError(err)) {
           try {
             handleFirestoreError(err, OperationType.LIST, COLLECTIONS.NOTIFICATIONS);
@@ -1708,7 +1751,7 @@ export function startRealtimeFirestoreListeners() {
 
     // 9. Live CONSUMER REPORTS Listener (merges replies without overwriting newer local/API replies)
     const unsubReports = onSnapshot(
-      collection(db, COLLECTIONS.REPORTS),
+      query(collection(db, COLLECTIONS.REPORTS), limit(250)),
       (snapshot) => {
         if (!snapshot.empty) {
           const cloudReports: ConsumerReport[] = [];
@@ -1835,7 +1878,7 @@ export function startRealtimeFirestoreListeners() {
 
     // 11. Live INSTALLATION REQUESTS Listener (propagates new installation scheduling & Admin validations live)
     const unsubInstallations = onSnapshot(
-      collection(db, COLLECTIONS.INSTALLATIONS),
+      query(collection(db, COLLECTIONS.INSTALLATIONS), limit(250)),
       (snapshot) => {
         if (!snapshot.empty) {
           const cloudReqs: WaterMeterInstallationRequest[] = [];
@@ -1926,26 +1969,32 @@ export async function directFindUserInFirestore(emailOrId: string): Promise<User
   if (!cleanSearch) return null;
 
   const restFindUser = async (): Promise<User | null> => {
+    if (isFirestoreReadQuotaExceeded()) return null;
     const candidates: User[] = [];
     if (cleanSearch.includes('@')) {
       const byLower = await queryCollectionViaFirestoreRest(COLLECTIONS.USERS, 'email', cleanSearch, 5);
       byLower.forEach((d) => candidates.push(d as User));
-      if (rawInput !== cleanSearch) {
+      if (rawInput !== cleanSearch && !isFirestoreReadQuotaExceeded()) {
         const byRaw = await queryCollectionViaFirestoreRest(COLLECTIONS.USERS, 'email', rawInput, 5);
         byRaw.forEach((d) => candidates.push(d as User));
       }
     } else {
       const byId = await queryCollectionViaFirestoreRest(COLLECTIONS.USERS, 'id', rawInput, 5);
       byId.forEach((d) => candidates.push(d as User));
-      const cleanAcc = rawInput.replace(/^#/, '').toUpperCase();
-      const byAcc = await queryCollectionViaFirestoreRest(COLLECTIONS.USERS, 'linkedAccountNumber', cleanAcc, 5);
-      byAcc.forEach((d) => candidates.push(d as User));
+      if (!isFirestoreReadQuotaExceeded()) {
+        const cleanAcc = rawInput.replace(/^#/, '').toUpperCase();
+        const byAcc = await queryCollectionViaFirestoreRest(COLLECTIONS.USERS, 'linkedAccountNumber', cleanAcc, 5);
+        byAcc.forEach((d) => candidates.push(d as User));
+      }
     }
     if (candidates.length === 0) return null;
     return candidates.reduce((acc, item) => mergeUserPair(acc, item));
   };
 
-  if (isFirestoreReadQuotaExceeded() || isFirestoreTransportPaused()) {
+  if (isFirestoreReadQuotaExceeded()) {
+    return null;
+  }
+  if (isFirestoreTransportPaused()) {
     return restFindUser().catch(() => null);
   }
 
@@ -2274,10 +2323,12 @@ export async function resolveConsumerAccountInFirestore(params: {
   if (!cleanEmail && !cleanUid && !cleanAcc && !cleanName) return null;
 
   const restResolveAccount = async () => {
+    if (isFirestoreReadQuotaExceeded()) return null;
     let resolvedUser: User | null = null;
     if (rawEmail) resolvedUser = await directFindUserInFirestore(rawEmail);
     else if (cleanUid) resolvedUser = await directFindUserInFirestore(cleanUid);
     else if (cleanAcc) resolvedUser = await directFindUserInFirestore(cleanAcc);
+    if (isFirestoreReadQuotaExceeded()) return null;
 
     const effAcc =
       cleanAcc ||
@@ -2288,18 +2339,19 @@ export async function resolveConsumerAccountInFirestore(params: {
     const effUid = cleanUid || (resolvedUser?.id || '').trim();
 
     const cands: Consumer[] = [];
-    if (effAcc) {
+    if (effAcc && !isFirestoreReadQuotaExceeded()) {
       const rAcc = await queryCollectionViaFirestoreRest(COLLECTIONS.CONSUMERS, 'accountNumber', effAcc, 5);
       rAcc.forEach((d) => cands.push(d as Consumer));
     }
-    if (effEmail) {
+    if (effEmail && !isFirestoreReadQuotaExceeded()) {
       const rEmail = await queryCollectionViaFirestoreRest(COLLECTIONS.CONSUMERS, 'email', effEmail, 5);
       rEmail.forEach((d) => cands.push(d as Consumer));
     }
-    if (effUid) {
+    if (effUid && !isFirestoreReadQuotaExceeded()) {
       const rUid = await queryCollectionViaFirestoreRest(COLLECTIONS.CONSUMERS, 'linkedUserId', effUid, 5);
       rUid.forEach((d) => cands.push(d as Consumer));
     }
+    if (isFirestoreReadQuotaExceeded()) return null;
 
     let resolvedConsumer: Consumer | null = null;
     if (cands.length > 0) {
@@ -2318,9 +2370,15 @@ export async function resolveConsumerAccountInFirestore(params: {
         }
       });
     };
-    if (finalAcc) addRestNotifs(await queryCollectionViaFirestoreRest(COLLECTIONS.NOTIFICATIONS, 'accountNumber', finalAcc, 30));
-    if (effEmail) addRestNotifs(await queryCollectionViaFirestoreRest(COLLECTIONS.NOTIFICATIONS, 'consumerEmail', effEmail, 30));
-    if (effUid) addRestNotifs(await queryCollectionViaFirestoreRest(COLLECTIONS.NOTIFICATIONS, 'userId', effUid, 30));
+    if (finalAcc && !isFirestoreReadQuotaExceeded()) {
+      addRestNotifs(await queryCollectionViaFirestoreRest(COLLECTIONS.NOTIFICATIONS, 'accountNumber', finalAcc, 30));
+    }
+    if (effEmail && !isFirestoreReadQuotaExceeded()) {
+      addRestNotifs(await queryCollectionViaFirestoreRest(COLLECTIONS.NOTIFICATIONS, 'consumerEmail', effEmail, 30));
+    }
+    if (effUid && !isFirestoreReadQuotaExceeded()) {
+      addRestNotifs(await queryCollectionViaFirestoreRest(COLLECTIONS.NOTIFICATIONS, 'userId', effUid, 30));
+    }
 
     return {
       isIssued,
@@ -2330,7 +2388,10 @@ export async function resolveConsumerAccountInFirestore(params: {
     };
   };
 
-  if (isFirestoreReadQuotaExceeded() || isFirestoreTransportPaused()) {
+  if (isFirestoreReadQuotaExceeded()) {
+    return null;
+  }
+  if (isFirestoreTransportPaused()) {
     return restResolveAccount().catch(() => null);
   }
 
@@ -2603,6 +2664,10 @@ export function subscribeToConsumerIdentityInFirestore(
   let resolveTimer: ReturnType<typeof setTimeout> | null = null;
 
   const safeSnapError = (err: any) => {
+    if (isQuotaError(err)) {
+      markFirestoreQuotaExceeded(err, 'read');
+      return;
+    }
     const msg = String(err?.message || err || '');
     if (
       msg.includes('ERR_BLOCKED_BY_CLIENT') ||
@@ -2618,14 +2683,16 @@ export function subscribeToConsumerIdentityInFirestore(
   };
 
   const triggerResolve = () => {
+    if (isFirestoreReadQuotaExceeded()) return;
     if (resolveTimer) clearTimeout(resolveTimer);
     resolveTimer = setTimeout(() => {
+      if (isFirestoreReadQuotaExceeded()) return;
       resolveConsumerAccountInFirestore(params)
         .then((res) => {
           if (res) onResolved(res);
         })
         .catch(() => {});
-    }, 120);
+    }, 600);
   };
 
   try {
@@ -2798,12 +2865,38 @@ function decodeFirestoreRestDocument(docObj: any): Record<string, any> | null {
   return out;
 }
 
+function isReadQuotaOnlyExceeded(): boolean {
+  const now = Date.now();
+  if (now < memoryReadQuotaUntil) return true;
+  if (typeof window !== 'undefined') {
+    try {
+      const storedUntil = Math.max(
+        Number(sessionStorage.getItem(READ_QUOTA_SESSION_KEY) || '0'),
+        Number(localStorage.getItem(READ_QUOTA_SESSION_KEY) || '0')
+      );
+      if (storedUntil > now) {
+        memoryReadQuotaUntil = storedUntil;
+        return true;
+      }
+    } catch {}
+  }
+  if (memoryReadQuotaUntil !== 0) {
+    memoryReadQuotaUntil = 0;
+    try {
+      sessionStorage.removeItem(READ_QUOTA_SESSION_KEY);
+      localStorage.removeItem(READ_QUOTA_SESSION_KEY);
+    } catch {}
+  }
+  return false;
+}
+
 async function queryCollectionViaFirestoreRest(
   collectionId: string,
   fieldPath: string,
   value: string,
   maxDocs = 100
 ): Promise<Record<string, any>[]> {
+  if (isReadQuotaOnlyExceeded()) return [];
   try {
     const dbId = firebaseConfig.firestoreDatabaseId || '(default)';
     const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${dbId}/documents:runQuery?key=${firebaseConfig.apiKey}`;
@@ -2825,6 +2918,10 @@ async function queryCollectionViaFirestoreRest(
       }),
       signal: AbortSignal.timeout(5000),
     });
+    if (res.status === 429) {
+      markFirestoreQuotaExceeded({ code: 'resource-exhausted', message: 'Free daily read units exceeded (HTTP 429)' }, 'read');
+      return [];
+    }
     if (!res.ok) return [];
     const rows = await res.json();
     if (!Array.isArray(rows)) return [];
@@ -2842,12 +2939,13 @@ async function queryCollectionViaFirestoreRest(
 /**
  * Fetches all readings belonging specifically to a single Consumer from Cloud Firestore,
  * using the Firestore Web SDK first and falling back cleanly to Firestore REST `:runQuery`
- * if WebChannel listeners are paused or throttled.
+ * ONLY if WebChannel transport is blocked (never when daily read quota is exhausted).
  */
 export async function fetchConsumerReadingsFromFirestore(params: {
   accountNumber?: string;
   meterNumber?: string;
 }): Promise<MeterReading[]> {
+  if (isReadQuotaOnlyExceeded()) return [];
   const cleanAcc = isRealIssuedAccountNumber(params.accountNumber)
     ? params.accountNumber!.replace(/^#/, '').trim().toUpperCase()
     : '';
@@ -2905,13 +3003,13 @@ export async function fetchConsumerReadingsFromFirestore(params: {
     }
   }
 
-  // Always fall back to direct HTTPS Firestore REST :runQuery if WebChannel SDK is paused/timed out
-  if (!sdkSuccess) {
-    if (cleanAcc) {
+  // Fall back to direct HTTPS Firestore REST :runQuery ONLY if WebChannel transport was paused (never when quota exceeded)
+  if (!sdkSuccess && !isReadQuotaOnlyExceeded()) {
+    if (cleanAcc && !isReadQuotaOnlyExceeded()) {
       const restAcc = await queryCollectionViaFirestoreRest(COLLECTIONS.READINGS, 'accountNumber', cleanAcc, 100);
       restAcc.forEach((docObj) => addReading(docObj));
     }
-    if (cleanMeter) {
+    if (cleanMeter && !isReadQuotaOnlyExceeded()) {
       const restMeter = await queryCollectionViaFirestoreRest(COLLECTIONS.READINGS, 'meterNumber', cleanMeter, 100);
       restMeter.forEach((docObj) => addReading(docObj));
     }
@@ -2924,6 +3022,7 @@ export async function fetchConsumerReadingsFromFirestore(params: {
  * Fetches all documents from a collection via Firestore REST `:runQuery` without needing WebChannel.
  */
 async function listCollectionViaFirestoreRest(collectionId: string, maxDocs = 500): Promise<Record<string, any>[]> {
+  if (isReadQuotaOnlyExceeded()) return [];
   try {
     const dbId = firebaseConfig.firestoreDatabaseId || '(default)';
     const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${dbId}/documents:runQuery?key=${firebaseConfig.apiKey}`;
@@ -2938,6 +3037,10 @@ async function listCollectionViaFirestoreRest(collectionId: string, maxDocs = 50
       }),
       signal: AbortSignal.timeout(8000),
     });
+    if (res.status === 429) {
+      markFirestoreQuotaExceeded({ code: 'resource-exhausted', message: 'Free daily read units exceeded (HTTP 429)' }, 'read');
+      return [];
+    }
     if (!res.ok) return [];
     const rows = await res.json();
     if (!Array.isArray(rows)) return [];
@@ -2956,6 +3059,7 @@ async function listCollectionViaFirestoreRest(collectionId: string, maxDocs = 50
  * Fetches active announcements from Cloud Firestore (SDK with HTTPS REST fallback).
  */
 export async function fetchAnnouncementsFromFirestore(): Promise<Announcement[]> {
+  if (isReadQuotaOnlyExceeded()) return [];
   let docs: Announcement[] = [];
   if (!isFirestoreReadQuotaExceeded() && !isFirestoreTransportPaused()) {
     try {
@@ -2968,7 +3072,7 @@ export async function fetchAnnouncementsFromFirestore(): Promise<Announcement[]>
       handleTransportOrQuotaFailure(error, 'read');
     }
   }
-  if (docs.length === 0) {
+  if (docs.length === 0 && !isReadQuotaOnlyExceeded()) {
     const restDocs = await listCollectionViaFirestoreRest(COLLECTIONS.ANNOUNCEMENTS, 100);
     docs = restDocs as Announcement[];
   }
@@ -2987,6 +3091,17 @@ export async function fetchAdminCollectionsFallbackFromFirestore(): Promise<{
   installations: WaterMeterInstallationRequest[];
   reports: ConsumerReport[];
 }> {
+  if (isReadQuotaOnlyExceeded()) {
+    return {
+      consumers: [],
+      readings: [],
+      readers: [],
+      meters: [],
+      announcements: [],
+      installations: [],
+      reports: [],
+    };
+  }
   const [consumersRaw, readingsRaw, readersRaw, metersRaw, annsRaw, instRaw, reportsRaw] = await Promise.all([
     listCollectionViaFirestoreRest(COLLECTIONS.CONSUMERS, 1000),
     listCollectionViaFirestoreRest(COLLECTIONS.READINGS, 1000),
@@ -2997,11 +3112,16 @@ export async function fetchAdminCollectionsFallbackFromFirestore(): Promise<{
     listCollectionViaFirestoreRest(COLLECTIONS.REPORTS, 300),
   ]);
 
+  const deletedReads = getDeletedReadingIds();
+  const deletedMeters = getDeletedMeterNumbers();
+
   return {
     consumers: (consumersRaw as Consumer[]).filter((c) => !isAccountTerminated(c)).map(normalizeConsumerRecord),
-    readings: readingsRaw as MeterReading[],
-    readers: readersRaw as MeterReader[],
-    meters: metersRaw as WaterMeter[],
+    readings: (readingsRaw as MeterReading[]).filter((r) => r?.id && !deletedReads.has(String(r.id).trim())),
+    readers: (readersRaw as MeterReader[]).filter((rd) => !isAccountTerminated(rd)),
+    meters: (metersRaw as WaterMeter[]).filter(
+      (m) => m?.meterNumber && !deletedMeters.has(String(m.meterNumber).trim().toUpperCase())
+    ),
     announcements: sanitizeAnnouncements(annsRaw as Announcement[]),
     installations: instRaw as WaterMeterInstallationRequest[],
     reports: reportsRaw as ConsumerReport[],
@@ -3013,6 +3133,7 @@ export async function fetchAdminCollectionsFallbackFromFirestore(): Promise<{
  * (with HTTPS REST fallback if WebChannel is paused) and updates local cache if newer.
  */
 export async function fetchTariffConfigFromFirestore(): Promise<Record<string, any> | null> {
+  if (isReadQuotaOnlyExceeded()) return null;
   let cloudCfg: Record<string, any> | null = null;
   if (!isFirestoreReadQuotaExceeded() && !isFirestoreTransportPaused()) {
     try {
@@ -3025,11 +3146,15 @@ export async function fetchTariffConfigFromFirestore(): Promise<Record<string, a
     }
   }
 
-  if (!cloudCfg) {
+  if (!cloudCfg && !isReadQuotaOnlyExceeded()) {
     try {
       const dbId = firebaseConfig.firestoreDatabaseId || '(default)';
       const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${dbId}/documents/${COLLECTIONS.SETTINGS}/tariff_config?key=${firebaseConfig.apiKey}`;
       const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
+      if (res.status === 429) {
+        markFirestoreQuotaExceeded({ code: 'resource-exhausted', message: 'Free daily read units exceeded (HTTP 429)' }, 'read');
+        return null;
+      }
       if (res.ok) {
         const docJson = await res.json();
         cloudCfg = decodeFirestoreRestDocument(docJson);

@@ -21,6 +21,7 @@ import {
 import { Consumer, MeterReading } from '../../types';
 import {
   calculateLatePenalty,
+  computeAccountBillIncrementalMap,
   getCanonicalBillSettlement,
   getReadingEffectiveBillAmount,
 } from '../../utils/tariffCalculator';
@@ -120,11 +121,25 @@ export const OverdueBillBanner: React.FC<OverdueBillBannerProps> = ({
 
   const isMinimized = bannerMode === 'minimized';
 
+  const incMap = computeAccountBillIncrementalMap(
+    effectiveOverdueBills,
+    consumerRecord?.accountNumber,
+    consumerRecord?.consumerType
+  );
   const primaryBill = effectiveOverdueBills[0];
   const primarySt = getCanonicalBillSettlement(primaryBill, consumerRecord.consumerType);
-  const grossCost = primarySt.grossTotal;
-  const paidAmt = primarySt.paidAmount;
-  const netDue = primarySt.remainingBalance;
+  const primaryInc = incMap.get(String(primaryBill.id));
+  const grossCost = primaryInc ? primaryInc.ownCycleGross : primarySt.grossTotal;
+  const paidAmt = primaryInc ? primaryInc.paidCredited : primarySt.paidAmount;
+  const netDue =
+    effectiveOverdueBills.length > 1
+      ? Math.round(
+          effectiveOverdueBills.reduce((s, b) => {
+            const bInc = incMap.get(String(b.id));
+            return s + (bInc ? bInc.incrementalRemaining : getCanonicalBillSettlement(b, consumerRecord?.consumerType).remainingBalance);
+          }, 0) * 100
+        ) / 100
+      : (primaryInc ? primaryInc.incrementalRemaining : primarySt.remainingBalance);
 
   const dueDateObj = primarySt.dueDateObj || new Date('2026-06-20');
   const daysOverdue = Math.max(1, primarySt.daysOverdue);
@@ -146,15 +161,21 @@ export const OverdueBillBanner: React.FC<OverdueBillBannerProps> = ({
     (daysOverdue >= 90 || overdueFullCyclesCount >= 3);
 
   // Standard Tagoloan Water District 10% Late Surcharge on Basic Water Charge
-  const basicForPenalty = getReadingEffectiveBillAmount(
-    primaryBill,
-    consumerRecord.consumerType === 'Commercial' ? 'Commercial' : 'Residential'
-  );
-  const latePenalty = primaryBill.penaltyAmount !== undefined
-    ? primaryBill.penaltyAmount
-    : calculateLatePenalty(basicForPenalty);
+  const latePenalty = Math.round(
+    effectiveOverdueBills.reduce((sum, b) => {
+      const bInc = incMap.get(String(b.id));
+      const rem = bInc ? bInc.incrementalRemaining : getCanonicalBillSettlement(b, consumerRecord?.consumerType).remainingBalance;
+      if (rem <= 0.01) return sum;
+      const basicForPenalty = getReadingEffectiveBillAmount(
+        b,
+        consumerRecord.consumerType === 'Commercial' ? 'Commercial' : 'Residential'
+      );
+      const pen = b.penaltyAmount !== undefined ? b.penaltyAmount : calculateLatePenalty(basicForPenalty);
+      return sum + pen;
+    }, 0) * 100
+  ) / 100;
 
-  const totalPayableWithPenalty = netDue + latePenalty;
+  const totalPayableWithPenalty = Math.round((netDue + latePenalty) * 100) / 100;
   const formattedDueDate = primaryBill.dueDate || dueDateObj.toLocaleDateString('en-US', {
     month: 'short',
     day: 'numeric',

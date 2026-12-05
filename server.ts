@@ -327,11 +327,74 @@ interface MobileReader {
 
 let registeredStaff: MobileReader[] = [];
 const terminatedStaffIdentifiers = new Set<string>();
+const deletedServerConsumerIdentifiers = new Set<string>();
+const deletedServerReadingIds = new Set<string>();
+const deletedServerMeterNumbers = new Set<string>();
 
 function isStaffTerminated(idOrUser?: string): boolean {
   if (!idOrUser) return false;
   const clean = idOrUser.trim().toLowerCase();
   return terminatedStaffIdentifiers.has(clean);
+}
+
+function normalizeConsumerTombstoneIdServer(val?: string | null): string {
+  if (!val) return "";
+  return String(val).replace(/^#/, "").trim().toLowerCase();
+}
+
+function addConsumerTombstoneServer(val?: string | null): void {
+  const clean = normalizeConsumerTombstoneIdServer(val);
+  if (clean && !clean.startsWith("pending")) {
+    deletedServerConsumerIdentifiers.add(clean);
+  }
+}
+
+function clearConsumerTombstoneServer(val?: string | null): void {
+  const clean = normalizeConsumerTombstoneIdServer(val);
+  if (clean) deletedServerConsumerIdentifiers.delete(clean);
+}
+
+function isConsumerDeletedServer(c?: { accountNumber?: string; email?: string; linkedUserId?: string; id?: string } | null): boolean {
+  if (!c) return false;
+  const keys = [c.accountNumber, c.email, c.linkedUserId, c.id]
+    .map(normalizeConsumerTombstoneIdServer)
+    .filter(Boolean);
+  return keys.some((k) => deletedServerConsumerIdentifiers.has(k));
+}
+
+function isReadingDeletedServer(id?: string | null): boolean {
+  if (!id) return false;
+  return deletedServerReadingIds.has(String(id).trim());
+}
+
+function isMeterDeletedServer(meterNumber?: string | null): boolean {
+  if (!meterNumber) return false;
+  const clean = String(meterNumber).trim().toUpperCase();
+  return Boolean(clean && deletedServerMeterNumbers.has(clean));
+}
+
+function parseLocalDateEndOfDayMsServer(value?: string | null): number {
+  if (!value) return 0;
+  const trimmed = String(value).trim();
+  if (!trimmed) return 0;
+  const isoMatch = /^(\d{4})-(\d{2})-(\d{2})/.exec(trimmed);
+  if (isoMatch) {
+    const d = new Date(Number(isoMatch[1]), Number(isoMatch[2]) - 1, Number(isoMatch[3]), 23, 59, 59, 999);
+    return Number.isNaN(d.getTime()) ? 0 : d.getTime();
+  }
+  const d = new Date(trimmed);
+  if (Number.isNaN(d.getTime())) return 0;
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate(), 23, 59, 59, 999).getTime();
+}
+
+function isConsumerExtensionActiveServer(
+  consumer?: { extensionStatus?: string; extensionGrantedUntil?: string } | null,
+  referenceNowMs: number = Date.now()
+): boolean {
+  if (!consumer) return false;
+  if (consumer.extensionStatus !== "approved") return false;
+  const deadlineMs = parseLocalDateEndOfDayMsServer(consumer.extensionGrantedUntil);
+  return deadlineMs > 0 && deadlineMs >= referenceNowMs;
 }
 
 // Consumers registry for mobile offline/online tag auto-matching
@@ -2109,6 +2172,9 @@ app.post("/api/consumers", (req, res) => {
     const prevExisting = idx >= 0 ? { ...syncedConsumers[idx] } : null;
     const wasPreviouslyValidated = prevExisting ? isValidatedConsumerForReader(prevExisting) : false;
 
+    // Clear any previous consumer tombstones if deliberately registering/creating a new consumer
+    [cleanAcc, cleanEmail, linkedUserId].forEach(clearConsumerTombstoneServer);
+
     if (idx >= 0) {
       syncedConsumers[idx] = { ...syncedConsumers[idx], ...record };
     } else {
@@ -2553,30 +2619,81 @@ app.post(["/api/consumers/:identifier/issue-id", "/api/consumers/:identifier/app
 // DELETE /api/consumers/:identifier
 app.delete("/api/consumers/:identifier", (req, res) => {
   try {
-    const { identifier } = req.params;
+    const rawIdentifier = decodeURIComponent(String(req.params.identifier || "")).trim();
+    const normIdent = normalizeConsumerTombstoneIdServer(rawIdentifier);
     const initialLen = syncedConsumers.length;
-    syncedConsumers = syncedConsumers.filter(c => 
-      c.accountNumber !== identifier && 
-      (!c.email || c.email.toLowerCase() !== identifier.toLowerCase()) &&
-      c.linkedUserId !== identifier
-    );
 
-    syncedPortalUsers = syncedPortalUsers.filter(u =>
-      u.linkedAccountNumber !== identifier &&
-      (!u.email || u.email.toLowerCase() !== identifier.toLowerCase()) &&
-      u.id !== identifier
-    );
+    const matchedConsumers = syncedConsumers.filter(c => {
+      const cAcc = normalizeConsumerTombstoneIdServer(c.accountNumber);
+      const cEmail = normalizeConsumerTombstoneIdServer(c.email);
+      const cUid = normalizeConsumerTombstoneIdServer(c.linkedUserId);
+      const cId = normalizeConsumerTombstoneIdServer(c.id);
+      return Boolean(normIdent && (cAcc === normIdent || cEmail === normIdent || cUid === normIdent || cId === normIdent));
+    });
+
+    addConsumerTombstoneServer(rawIdentifier);
+    const purgedAccounts = new Set<string>();
+    const purgedMeters = new Set<string>();
+    matchedConsumers.forEach(c => {
+      addConsumerTombstoneServer(c.accountNumber);
+      addConsumerTombstoneServer(c.email);
+      addConsumerTombstoneServer(c.linkedUserId);
+      addConsumerTombstoneServer(c.id);
+      const accNorm = normalizeConsumerTombstoneIdServer(c.accountNumber);
+      if (accNorm && isIssuedAccountNumberServer(c.accountNumber)) purgedAccounts.add(accNorm);
+      if (c.meterNumber) purgedMeters.add(String(c.meterNumber).trim().toUpperCase());
+    });
+
+    syncedConsumers = syncedConsumers.filter(c => !matchedConsumers.includes(c));
+
+    syncedPortalUsers = syncedPortalUsers.filter(u => {
+      const uAcc = normalizeConsumerTombstoneIdServer(u.linkedAccountNumber);
+      const uEmail = normalizeConsumerTombstoneIdServer(u.email);
+      const uId = normalizeConsumerTombstoneIdServer(u.id);
+      return !(normIdent && (uAcc === normIdent || uEmail === normIdent || uId === normIdent)) &&
+             !(uAcc && purgedAccounts.has(uAcc));
+    });
+
+    // Unlink any water meters assigned to the purged consumer
+    syncedMeters.forEach((m) => {
+      const mAcc = normalizeConsumerTombstoneIdServer(m.linkedAccountNumber);
+      if ((mAcc && (mAcc === normIdent || purgedAccounts.has(mAcc))) || purgedMeters.has(String(m.meterNumber || "").trim().toUpperCase())) {
+        m.linkedAccountNumber = undefined;
+        if (m.status === "active") m.status = "unassigned";
+      }
+    });
+
+    // Purge pending readings & billing records tied strictly to the terminated consumer
+    if (purgedAccounts.size > 0 || normIdent) {
+      pendingMobileReadings = pendingMobileReadings.filter(r => {
+        const rAcc = normalizeConsumerTombstoneIdServer(r.accountNumber);
+        const drop = Boolean(rAcc && (rAcc === normIdent || purgedAccounts.has(rAcc)));
+        if (drop && r.id) deletedServerReadingIds.add(String(r.id).trim());
+        return !drop;
+      });
+      let billingsModified = false;
+      for (const [key, rec] of Array.from(reconciledBillingRecords.entries())) {
+        const rAcc = normalizeConsumerTombstoneIdServer(rec?.accountNumber);
+        if (rAcc && (rAcc === normIdent || purgedAccounts.has(rAcc))) {
+          reconciledBillingRecords.delete(key);
+          deletedServerReadingIds.add(String(key).trim());
+          billingsModified = true;
+        }
+      }
+      if (billingsModified) saveBillingsSyncStore();
+    }
+
     savePortalSyncStore();
 
     broadcast("CONSUMER_DELETED", {
-      identifier,
-      message: `Consumer ${identifier} removed from registry.`
+      identifier: rawIdentifier,
+      message: `Consumer ${rawIdentifier} removed from registry.`
     });
 
     res.json({
       success: true,
-      message: `Consumer ${identifier} removed.`,
-      removed: syncedConsumers.length < initialLen
+      message: `Consumer ${rawIdentifier} removed.`,
+      removed: syncedConsumers.length < initialLen || matchedConsumers.length > 0
     });
   } catch (err) {
     res.status(500).json({ success: false, message: "Failed to delete consumer." });
@@ -2595,7 +2712,15 @@ app.post("/api/consumers/reconcile", (req, res) => {
       if (!iu || iu.role === "admin") return;
       const cleanEmail = (iu.email || "").trim().toLowerCase();
       const cleanId = (iu.id || "").trim();
+      const cleanLinkedAcc = normalizeConsumerTombstoneIdServer(iu.linkedAccountNumber);
       if (!cleanEmail && !cleanId) return;
+      if (
+        (cleanEmail && deletedServerConsumerIdentifiers.has(cleanEmail)) ||
+        (cleanId && deletedServerConsumerIdentifiers.has(cleanId.toLowerCase())) ||
+        (cleanLinkedAcc && deletedServerConsumerIdentifiers.has(cleanLinkedAcc))
+      ) {
+        return;
+      }
 
       const uIdx = syncedPortalUsers.findIndex(u =>
         (cleanEmail && u.email && u.email.toLowerCase() === cleanEmail) ||
@@ -2656,6 +2781,7 @@ app.post("/api/consumers/reconcile", (req, res) => {
 
     incomingConsumers.forEach(ic => {
       if (!ic || !ic.name) return;
+      if (isConsumerDeletedServer(ic)) return;
       const icAcc = (ic.accountNumber || "").trim().toUpperCase();
       const icIssued =
         isIssuedAccountNumberServer(icAcc) &&
@@ -2715,8 +2841,8 @@ app.post("/api/consumers/reconcile", (req, res) => {
 
           const maxRecordedBal = Math.max(Number(existing.outstandingBalance ?? 0), Number(ic.outstandingBalance ?? 0));
           const hasExtApproved =
-            (existing.extensionStatus === "approved" && existing.extensionGrantedUntil && new Date(existing.extensionGrantedUntil).getTime() >= new Date().setHours(0, 0, 0, 0)) ||
-            (ic.extensionStatus === "approved" && ic.extensionGrantedUntil && new Date(ic.extensionGrantedUntil).getTime() >= new Date().setHours(0, 0, 0, 0));
+            isConsumerExtensionActiveServer(existing) ||
+            isConsumerExtensionActiveServer(ic);
 
           if (existingStatus !== incomingStatus) {
             if (existingStatusTs > incomingStatusTs) {
@@ -3923,10 +4049,22 @@ app.post("/api/readings/:id/approve", (req, res) => {
     const targetConsumer = syncedConsumers.find(
       c => String(c.accountNumber || "").replace(/^#/, "").trim().toUpperCase() === cleanAcc
     );
-    if (targetConsumer) {
+    if (
+      targetConsumer &&
+      (!targetConsumer.lastReadingDate ||
+        !item.readingDate ||
+        item.readingDate >= targetConsumer.lastReadingDate)
+    ) {
       targetConsumer.previousReading = normalizeOdometerServer(item.currentReading ?? item.presentReading ?? 0);
-      targetConsumer.lastReadingDate = item.readingDate;
+      targetConsumer.lastReadingDate = item.readingDate || targetConsumer.lastReadingDate;
       forwardConsumerToMobileTerminal(targetConsumer, false).catch(() => {});
+    }
+    const cleanMeter = String(item.meterNumber || targetConsumer?.meterNumber || "").trim().toUpperCase();
+    if (cleanMeter) {
+      const mRec = syncedMeters.find(m => m.meterNumber.toUpperCase() === cleanMeter);
+      if (mRec) {
+        mRec.lastReadingValue = normalizeOdometerServer(item.currentReading ?? item.presentReading ?? 0);
+      }
     }
     savePortalSyncStore();
     broadcast("READING_VERIFIED", {
@@ -3964,22 +4102,39 @@ app.post(["/api/readings/batch-approve", "/api/readings/approve-batch"], (req, r
 
   let approvedCount = 0;
   const idSet = new Set(ids.map(id => String(id).trim()));
+  const matchedItems = pendingMobileReadings
+    .filter(item => idSet.has(item.id))
+    .sort((a, b) =>
+      new Date(a.readingDate || a.submittedAt || 0).getTime() -
+      new Date(b.readingDate || b.submittedAt || 0).getTime()
+    );
 
-  for (const item of pendingMobileReadings) {
-    if (idSet.has(item.id)) {
-      item.status = "approved";
-      item.approvedBy = approvedBy;
-      approvedCount++;
+  for (const item of matchedItems) {
+    item.status = "approved";
+    item.approvedBy = approvedBy;
+    approvedCount++;
 
-      const cleanAcc = String(item.accountNumber || "").replace(/^#/, "").trim().toUpperCase();
-      const targetConsumer = syncedConsumers.find(
-        c => String(c.accountNumber || "").replace(/^#/, "").trim().toUpperCase() === cleanAcc
-      );
-      if (targetConsumer) {
-        targetConsumer.previousReading = normalizeOdometerServer(item.currentReading ?? item.presentReading ?? 0);
-        targetConsumer.lastReadingDate = item.readingDate;
+    const cleanAcc = String(item.accountNumber || "").replace(/^#/, "").trim().toUpperCase();
+    const targetConsumer = syncedConsumers.find(
+      c => String(c.accountNumber || "").replace(/^#/, "").trim().toUpperCase() === cleanAcc
+    );
+    if (
+      targetConsumer &&
+      (!targetConsumer.lastReadingDate ||
+        !item.readingDate ||
+        item.readingDate >= targetConsumer.lastReadingDate)
+    ) {
+      targetConsumer.previousReading = normalizeOdometerServer(item.currentReading ?? item.presentReading ?? 0);
+      targetConsumer.lastReadingDate = item.readingDate || targetConsumer.lastReadingDate;
+    }
+    const cleanMeter = String(item.meterNumber || targetConsumer?.meterNumber || "").trim().toUpperCase();
+    if (cleanMeter) {
+      const mRec = syncedMeters.find(m => m.meterNumber.toUpperCase() === cleanMeter);
+      if (mRec) {
+        mRec.lastReadingValue = normalizeOdometerServer(item.currentReading ?? item.presentReading ?? 0);
       }
     }
+    forwardReadingDecisionToMobileTerminal(item.id, "approve", approvedBy).catch(() => {});
   }
 
   if (approvedCount > 0) {
@@ -3996,6 +4151,79 @@ app.post(["/api/readings/batch-approve", "/api/readings/approve-batch"], (req, r
     count: approvedCount,
     message: `${approvedCount} reading(s) approved successfully.`
   });
+});
+
+// 7.02 Admin Deletes / Voids a Meter Reading or Billing Entry Permanently (DELETE /api/readings/:id, DELETE /api/billings/:id)
+app.delete(["/api/readings/:id", "/api/billings/:id"], (req, res) => {
+  try {
+    const cleanId = decodeURIComponent(String(req.params.id || "")).trim();
+    if (!cleanId) {
+      return res.status(400).json({ success: false, message: "Reading ID is required." });
+    }
+
+    deletedServerReadingIds.add(cleanId);
+    const pendingTarget = pendingMobileReadings.find(r => r.id === cleanId);
+    const billedTarget = reconciledBillingRecords.get(cleanId);
+    const affectedAcc = String(billedTarget?.accountNumber || pendingTarget?.accountNumber || "")
+      .replace(/^#/, "")
+      .trim()
+      .toUpperCase();
+
+    const beforePendingLen = pendingMobileReadings.length;
+    pendingMobileReadings = pendingMobileReadings.filter(r => r.id !== cleanId);
+    const removedBilling = reconciledBillingRecords.delete(cleanId);
+
+    if (affectedAcc) {
+      const targetConsumer = syncedConsumers.find(
+        c => String(c.accountNumber || "").replace(/^#/, "").trim().toUpperCase() === affectedAcc
+      );
+      if (targetConsumer) {
+        const accountIssuedBills = Array.from(reconciledBillingRecords.values()).filter(b => {
+          if (!b || b.status === "cancelled") return false;
+          const bAcc = String(b.accountNumber || "").replace(/^#/, "").trim().toUpperCase();
+          if (bAcc !== affectedAcc) return false;
+          return isIssuedBillServer(b);
+        });
+        const newBal = computeAccountOutstandingBalanceServer(
+          accountIssuedBills,
+          targetConsumer.consumerType || "Residential"
+        );
+        targetConsumer.outstandingBalance = newBal;
+        const verifiedRemaining = Array.from(reconciledBillingRecords.values())
+          .filter(b => b && b.status === "verified" && String(b.accountNumber || "").replace(/^#/, "").trim().toUpperCase() === affectedAcc)
+          .sort(compareReadingsServerDesc);
+        if (verifiedRemaining.length > 0) {
+          targetConsumer.previousReading = normalizeOdometerServer(verifiedRemaining[0].currentReading ?? verifiedRemaining[0].presentReading ?? 0);
+          targetConsumer.lastReadingDate = verifiedRemaining[0].readingDate || targetConsumer.lastReadingDate;
+        }
+        reconcileConsumerDisconnectionStateServer(targetConsumer, accountIssuedBills, { ledgerConfirmed: true });
+        broadcast("CONSUMER_UPDATED", {
+          consumer: targetConsumer,
+          accountNumber: targetConsumer.accountNumber,
+          status: targetConsumer.status,
+          outstandingBalance: targetConsumer.outstandingBalance,
+          statusUpdatedAt: targetConsumer.statusUpdatedAt,
+        });
+      }
+    }
+
+    saveBillingsSyncStore();
+    savePortalSyncStore();
+
+    broadcast("READING_DELETED", {
+      id: cleanId,
+      accountNumber: affectedAcc || undefined,
+      message: `Reading/Billing record #${cleanId} permanently deleted.`,
+    });
+
+    res.json({
+      success: true,
+      id: cleanId,
+      removed: removedBilling || pendingMobileReadings.length < beforePendingLen,
+    });
+  } catch {
+    res.status(500).json({ success: false, message: "Failed to delete reading record." });
+  }
 });
 
 // 7.05 Admin Rejects / Flags Reading for Field Re-inspection (POST / PATCH /api/readings/:id/reject)
@@ -4104,6 +4332,122 @@ function parseBillDueCutoffMsServer(bill: any): { dueDateObj: Date; dueCutoffMs:
   return { dueDateObj, dueCutoffMs: endOfDay.getTime() };
 }
 
+function isIssuedBillServer(bill: any): boolean {
+  if (!bill || typeof bill !== "object") return false;
+  const st = String(bill.status || "").trim();
+  if (
+    st === "cancelled" ||
+    st === "pending" ||
+    st === "pending_approval" ||
+    st === "PENDING_SYNC" ||
+    st === "flagged_abnormal"
+  ) {
+    return false;
+  }
+  const hasPaid = Number(bill.paidAmount || 0) > 0;
+  return Boolean(
+    bill.isBillingIssued ||
+      bill.billingIssuedAt ||
+      bill.invoiceNumber ||
+      bill.paymentStatus === "paid" ||
+      bill.paymentStatus === "partial" ||
+      hasPaid ||
+      Boolean(bill.orNumber) ||
+      (st === "verified" && typeof bill.billAmount === "number" && Boolean(bill.dueDate))
+  );
+}
+
+function getEffectiveServerTariffRates(
+  classification: string = "Residential",
+  tariffVersion?: number
+): { ratePerM3: number; franchiseTaxRate: number; latePaymentSurchargeRate: number } {
+  const isComm = String(classification || "").toLowerCase().includes("comm");
+  const ver = Number(tariffVersion || 1);
+  if (ver > 1 && inMemoryTariffConfig && typeof inMemoryTariffConfig === "object") {
+    const classCfg = isComm ? inMemoryTariffConfig.commercial : inMemoryTariffConfig.residential;
+    const rate =
+      typeof classCfg?.ratePerM3 === "number" && classCfg.ratePerM3 > 0
+        ? classCfg.ratePerM3
+        : typeof classCfg?.baseMinCharge === "number" && classCfg.baseMinCharge > 0
+          ? classCfg.baseMinCharge
+          : isComm
+            ? 25.0
+            : 10.0;
+    const fTaxRate =
+      typeof inMemoryTariffConfig.franchiseTaxRate === "number" && inMemoryTariffConfig.franchiseTaxRate >= 0
+        ? inMemoryTariffConfig.franchiseTaxRate
+        : 0.02;
+    const lPenRate =
+      typeof inMemoryTariffConfig.latePaymentSurchargeRate === "number" && inMemoryTariffConfig.latePaymentSurchargeRate >= 0
+        ? inMemoryTariffConfig.latePaymentSurchargeRate
+        : 0.10;
+    return { ratePerM3: rate, franchiseTaxRate: fTaxRate, latePaymentSurchargeRate: lPenRate };
+  }
+  return {
+    ratePerM3: isComm ? 25.0 : 10.0,
+    franchiseTaxRate: 0.02,
+    latePaymentSurchargeRate: 0.10,
+  };
+}
+
+function calculateWaterTariffServer(
+  consumption: number,
+  classification: string = "Residential",
+  tariffVersion?: number
+): number {
+  const usage = Math.max(0, Number(consumption || 0));
+  if (usage <= 0) return 0;
+  const isComm = String(classification || "").toLowerCase().includes("comm");
+  const ver = Number(tariffVersion || 1);
+  const { ratePerM3 } = getEffectiveServerTariffRates(classification, ver);
+  if (ver <= 1 || !inMemoryTariffConfig || typeof inMemoryTariffConfig !== "object") {
+    return Math.round(usage * ratePerM3 * 100) / 100;
+  }
+  const classCfg = isComm ? inMemoryTariffConfig.commercial : inMemoryTariffConfig.residential;
+  if (!classCfg || typeof classCfg !== "object") {
+    return Math.round(usage * ratePerM3 * 100) / 100;
+  }
+
+  const block0 = Math.min(usage, 10);
+  let total = block0 * ratePerM3;
+  let remaining = usage - block0;
+  if (remaining <= 0) return Math.round(total * 100) / 100;
+
+  const t1 = typeof classCfg.tier1_rate === "number" && classCfg.tier1_rate > 0 ? classCfg.tier1_rate : ratePerM3;
+  const b1 = Math.min(remaining, 10);
+  total += b1 * t1;
+  remaining -= b1;
+  if (remaining <= 0) return Math.round(total * 100) / 100;
+
+  const t2 = typeof classCfg.tier2_rate === "number" && classCfg.tier2_rate > 0 ? classCfg.tier2_rate : t1;
+  const b2 = Math.min(remaining, 10);
+  total += b2 * t2;
+  remaining -= b2;
+  if (remaining <= 0) return Math.round(total * 100) / 100;
+
+  const t3 = typeof classCfg.tier3_rate === "number" && classCfg.tier3_rate > 0 ? classCfg.tier3_rate : t2;
+  const b3 = Math.min(remaining, 10);
+  total += b3 * t3;
+  remaining -= b3;
+  if (remaining <= 0) return Math.round(total * 100) / 100;
+
+  if (!isComm) {
+    const t4 = typeof classCfg.tier4_rate === "number" && classCfg.tier4_rate > 0 ? classCfg.tier4_rate : t3;
+    total += remaining * t4;
+    return Math.round(total * 100) / 100;
+  }
+
+  const t4 = typeof classCfg.tier4_rate === "number" && classCfg.tier4_rate > 0 ? classCfg.tier4_rate : t3;
+  const b4 = Math.min(remaining, 10);
+  total += b4 * t4;
+  remaining -= b4;
+  if (remaining <= 0) return Math.round(total * 100) / 100;
+
+  const t5 = typeof classCfg.tier5_rate === "number" && classCfg.tier5_rate > 0 ? classCfg.tier5_rate : t4;
+  total += remaining * t5;
+  return Math.round(total * 100) / 100;
+}
+
 function getCanonicalBillSettlementServer(
   bill: any,
   fallbackClassification: string = "Residential",
@@ -4128,19 +4472,18 @@ function getCanonicalBillSettlementServer(
       qualifiesAsOverdueCycle: false,
     };
   }
-  const isComm = String(bill.classification || fallbackClassification || "").toLowerCase().includes("comm");
-  const ratePerM3 = isComm ? 25.0 : 10.0;
+  const cls = String(bill.classification || fallbackClassification || "Residential");
+  const ver = Number(bill.appliedTariffVersion || 1);
+  const rates = getEffectiveServerTariffRates(cls, ver);
   const usage = Math.max(0, Number(bill.consumption || 0));
   const basicCharge =
     typeof bill.billAmount === "number" && bill.billAmount >= 0
       ? Math.round(bill.billAmount * 100) / 100
-      : usage <= 0
-        ? 0
-        : Math.round(usage * ratePerM3 * 100) / 100;
+      : calculateWaterTariffServer(usage, cls, ver);
   const franchiseTax =
     typeof bill.franchiseTax === "number" && bill.franchiseTax >= 0
       ? Math.round(bill.franchiseTax * 100) / 100
-      : Math.round(basicCharge * 0.02 * 100) / 100;
+      : Math.round(basicCharge * rates.franchiseTaxRate * 100) / 100;
   const arrears = Math.max(0, Math.round(Number(bill.arrears || 0) * 100) / 100);
   const canonicalTotal = Math.round((basicCharge + franchiseTax + arrears) * 100) / 100;
   const storedTotal = typeof bill.totalAmount === "number" ? Math.round(bill.totalAmount * 100) / 100 : 0;
@@ -4156,20 +4499,7 @@ function getCanonicalBillSettlementServer(
   const hasOutstandingBalance = !isCleared && remainingBalance > 0.01;
   const isPartial = hasOutstandingBalance && (paidAmount > 0 || bill.paymentStatus === "partial");
   const isUnpaid = hasOutstandingBalance && !isPartial;
-  const isIssued = Boolean(
-    bill.status !== "pending" &&
-      bill.status !== "pending_approval" &&
-      bill.status !== "PENDING_SYNC" &&
-      bill.status !== "flagged_abnormal" &&
-      (bill.isBillingIssued ||
-        bill.billingIssuedAt ||
-        bill.invoiceNumber ||
-        bill.paymentStatus === "paid" ||
-        bill.paymentStatus === "partial" ||
-        rawPaid > 0 ||
-        Boolean(bill.orNumber) ||
-        (bill.status === "verified" && typeof bill.billAmount === "number" && Boolean(bill.dueDate)))
-  );
+  const isIssued = isIssuedBillServer(bill);
   const dueInfo = parseBillDueCutoffMsServer(bill);
   const isOverdue = Boolean(isIssued && hasOutstandingBalance && dueInfo && referenceNowMs > dueInfo.dueCutoffMs);
   const daysOverdue =
@@ -4195,29 +4525,85 @@ function getCanonicalBillSettlementServer(
   };
 }
 
-function computeAccountOutstandingBalanceServer(accountIssuedBills: any[], fallbackClassification: string = "Residential"): number {
+function computeAccountBillIncrementalMapServer(
+  accountIssuedBills: any[],
+  fallbackClassification: string = "Residential"
+): Map<string, { ownCycleGross: number; paidCredited: number; incrementalRemaining: number }> {
+  const result = new Map<string, { ownCycleGross: number; paidCredited: number; incrementalRemaining: number }>();
   const validBills = (Array.isArray(accountIssuedBills) ? accountIssuedBills : []).filter(
-    (b) => b && b.status !== "cancelled"
+    (b) => b && b.status !== "cancelled" && isIssuedBillServer(b)
   );
-  if (validBills.length === 0) return 0;
-  const chronological = [...validBills].sort(
-    (a, b) =>
+  if (validBills.length === 0) return result;
+  const chronological = [...validBills].sort((a, b) => {
+    const diff =
       new Date(a.readingDate || a.billingIssuedAt || 0).getTime() -
-      new Date(b.readingDate || b.billingIssuedAt || 0).getTime()
-  );
-  const latest = chronological[chronological.length - 1];
-  const latestSettlement = getCanonicalBillSettlementServer(latest, latest.classification || fallbackClassification);
-  if (latest.arrears !== undefined && Number(latest.arrears) > 0) {
-    return latestSettlement.isCleared ? 0 : latestSettlement.remainingBalance;
+      new Date(b.readingDate || b.billingIssuedAt || 0).getTime();
+    if (diff !== 0) return diff;
+    return String(a.id || "").localeCompare(String(b.id || ""));
+  });
+
+  const items = chronological.map((bill, idx) => {
+    const st = getCanonicalBillSettlementServer(bill, bill.classification || fallbackClassification);
+    const cycleBase = Math.round((st.basicCharge + st.franchiseTax) * 100) / 100;
+    return {
+      id: String(bill.id || idx),
+      st,
+      cycleBase,
+      rawArrears: st.arrears,
+      ownGross: 0,
+      remaining: 0,
+      paidRaw: st.isCleared ? Math.max(st.paidAmount, st.grossTotal) : st.paidAmount,
+    };
+  });
+
+  let cumulativeOwnGross = 0;
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const excessOpening =
+      i === 0 ? it.rawArrears : Math.max(0, Math.round((it.rawArrears - cumulativeOwnGross) * 100) / 100);
+    it.ownGross = Math.round((it.cycleBase + excessOpening) * 100) / 100;
+    cumulativeOwnGross = Math.round((cumulativeOwnGross + it.ownGross) * 100) / 100;
   }
+
+  let overflowPool = 0;
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (it.paidRaw >= it.ownGross) {
+      it.remaining = 0;
+      overflowPool = Math.round((overflowPool + Math.max(0, it.paidRaw - it.ownGross)) * 100) / 100;
+    } else {
+      it.remaining = Math.max(0, Math.round((it.ownGross - it.paidRaw) * 100) / 100);
+    }
+  }
+
+  if (overflowPool > 0.009) {
+    for (let i = 0; i < items.length && overflowPool > 0.009; i++) {
+      const it = items[i];
+      if (it.remaining <= 0) continue;
+      const absorb = Math.min(it.remaining, overflowPool);
+      it.remaining = Math.max(0, Math.round((it.remaining - absorb) * 100) / 100);
+      overflowPool = Math.max(0, Math.round((overflowPool - absorb) * 100) / 100);
+    }
+  }
+
+  for (const it of items) {
+    const rem = it.remaining <= 0.01 ? 0 : it.remaining;
+    result.set(it.id, {
+      ownCycleGross: it.ownGross,
+      paidCredited: Math.max(0, Math.round((it.ownGross - rem) * 100) / 100),
+      incrementalRemaining: rem,
+    });
+  }
+  return result;
+}
+
+function computeAccountOutstandingBalanceServer(accountIssuedBills: any[], fallbackClassification: string = "Residential"): number {
+  const incMap = computeAccountBillIncrementalMapServer(accountIssuedBills, fallbackClassification);
+  if (incMap.size === 0) return 0;
   let totalUnsettled = 0;
-  for (const b of chronological) {
-    const st = getCanonicalBillSettlementServer(b, b.classification || fallbackClassification);
-    if (st.isCleared || !st.hasOutstandingBalance) continue;
-    const cycleCharge = Math.round((st.basicCharge + st.franchiseTax) * 100) / 100;
-    const cycleRem = Math.max(0, Math.round((cycleCharge - st.paidAmount) * 100) / 100);
-    totalUnsettled += cycleRem;
-  }
+  incMap.forEach((v) => {
+    totalUnsettled += v.incrementalRemaining;
+  });
   return Math.round(totalUnsettled * 100) / 100;
 }
 
@@ -4304,12 +4690,13 @@ function normalizeBillingRecordToOfficialBaselineServer(r: any): any {
   );
   if (!hasIssuedBilling) return r;
 
-  const isComm = String(r.classification || "").toLowerCase().includes("comm");
-  const ratePerM3 = isComm ? 25.0 : 10.0;
+  const cls = String(r.classification || "Residential");
+  const ver = Number(r.appliedTariffVersion || 1);
+  const rates = getEffectiveServerTariffRates(cls, ver);
   const usage = Math.max(0, Number(r.consumption || 0));
-  const basic = usage <= 0 ? 0 : Math.round(usage * ratePerM3 * 100) / 100;
-  const fTax = Math.round(basic * 0.02 * 100) / 100;
-  const lPen = Math.round(basic * 0.10 * 100) / 100;
+  const basic = calculateWaterTariffServer(usage, cls, ver);
+  const fTax = Math.round(basic * rates.franchiseTaxRate * 100) / 100;
+  const lPen = Math.round(basic * rates.latePaymentSurchargeRate * 100) / 100;
   const arr = Math.max(0, Number(r.arrears || 0));
   const totalDue = Math.round((basic + fTax + arr) * 100) / 100;
   const afterDue = Math.round((totalDue + lPen) * 100) / 100;
@@ -4388,8 +4775,9 @@ function scoreBilledSnapshotServer(s: any): [number, number, number, number, num
     s.currentReading ?? s.presentReading,
     s.consumption
   );
-  const isComm = String(s.classification || "").toLowerCase().includes("comm");
-  const officialBasic = odo.consumption <= 0 ? 0 : Math.round(odo.consumption * (isComm ? 25.0 : 10.0) * 100) / 100;
+  const cls = String(s.classification || "Residential");
+  const ver = Number(s.appliedTariffVersion || 1);
+  const officialBasic = calculateWaterTariffServer(odo.consumption, cls, ver);
   const hasProof = hasAuthenticPaymentProofServer(s) ? 1 : 0;
   const isBilled =
     s.isBillingIssued ||
@@ -4732,7 +5120,7 @@ app.post("/api/billings/reconcile", (req, res) => {
   let storeChanged = false;
 
   for (const r of incoming) {
-    if (!r || !r.id) continue;
+    if (!r || !r.id || isReadingDeletedServer(r.id)) continue;
     const prev = reconciledBillingRecords.get(r.id);
     const merged = mergeBillingRecordServer(prev, r);
     if (!prev || JSON.stringify(prev) !== JSON.stringify(merged)) {
@@ -4769,15 +5157,16 @@ app.post("/api/billings/reconcile", (req, res) => {
 
     const wasBilled = Boolean(prev?.isBillingIssued || prev?.billingIssuedAt || prev?.invoiceNumber);
     const nowBilled = Boolean(merged.isBillingIssued || merged.billingIssuedAt || merged.invoiceNumber);
-    if (!wasBilled && nowBilled) {
+    if (!wasBilled && nowBilled && merged.status !== "cancelled") {
       newlyBilled.push(merged);
     }
     const prevPaidAmt = Number(prev?.paidAmount || 0);
     const nextPaidAmt = Number(merged.paidAmount || 0);
     if (
-      (prev?.paymentStatus !== "paid" && merged.paymentStatus === "paid") ||
-      (prev?.paymentStatus !== "partial" && merged.paymentStatus === "partial") ||
-      nextPaidAmt > prevPaidAmt + 0.009
+      merged.status !== "cancelled" &&
+      ((prev?.paymentStatus !== "paid" && merged.paymentStatus === "paid") ||
+        (prev?.paymentStatus !== "partial" && merged.paymentStatus === "partial") ||
+        nextPaidAmt > prevPaidAmt + 0.009)
     ) {
       newlyPaid.push(merged);
     }
@@ -4796,22 +5185,20 @@ app.post("/api/billings/reconcile", (req, res) => {
         if (!b || b.status === "cancelled") return false;
         const bAcc = String(b.accountNumber || "").replace(/^#/, "").trim().toUpperCase();
         if (bAcc !== accUpper) return false;
-        return Boolean(b.isBillingIssued || b.billingIssuedAt || b.invoiceNumber || b.paymentStatus === "paid" || b.paymentStatus === "partial");
+        return isIssuedBillServer(b);
       });
-      if (accountIssuedBills.length > 0) {
-        const sumRemaining = computeAccountOutstandingBalanceServer(
-          accountIssuedBills,
-          targetConsumer.consumerType || "Residential"
-        );
-        if (Math.abs(Number(targetConsumer.outstandingBalance || 0) - sumRemaining) > 0.009) {
-          targetConsumer.outstandingBalance = sumRemaining;
-          storeChanged = true;
-        }
-        const statusRes = reconcileConsumerDisconnectionStateServer(targetConsumer, accountIssuedBills);
-        if (statusRes.changed) {
-          storeChanged = true;
-          statusUpdatedConsumers.push(targetConsumer);
-        }
+      const sumRemaining = computeAccountOutstandingBalanceServer(
+        accountIssuedBills,
+        targetConsumer.consumerType || "Residential"
+      );
+      if (Math.abs(Number(targetConsumer.outstandingBalance || 0) - sumRemaining) > 0.009) {
+        targetConsumer.outstandingBalance = sumRemaining;
+        storeChanged = true;
+      }
+      const statusRes = reconcileConsumerDisconnectionStateServer(targetConsumer, accountIssuedBills, { ledgerConfirmed: true });
+      if (statusRes.changed) {
+        storeChanged = true;
+        statusUpdatedConsumers.push(targetConsumer);
       }
     }
   }
@@ -5608,6 +5995,9 @@ function savePortalSyncStore(): void {
       users: syncedPortalUsers,
       staff: registeredStaff,
       terminatedStaff: Array.from(terminatedStaffIdentifiers),
+      deletedConsumerIdentifiers: Array.from(deletedServerConsumerIdentifiers),
+      deletedReadingIds: Array.from(deletedServerReadingIds),
+      deletedMeterNumbers: Array.from(deletedServerMeterNumbers),
       mobileReadings: pendingMobileReadings,
       meters: syncedMeters,
       notifications: inMemoryNotifications,
@@ -6018,6 +6408,27 @@ function loadPortalSyncStore(): void {
       });
     }
 
+    if (Array.isArray(parsed?.deletedConsumerIdentifiers)) {
+      parsed.deletedConsumerIdentifiers.forEach((ident: unknown) => {
+        if (typeof ident === "string") addConsumerTombstoneServer(ident);
+      });
+    }
+
+    if (Array.isArray(parsed?.deletedReadingIds)) {
+      parsed.deletedReadingIds.forEach((id: unknown) => {
+        if (typeof id === "string" && id.trim()) {
+          deletedServerReadingIds.add(id.trim());
+          reconciledBillingRecords.delete(id.trim());
+        }
+      });
+    }
+
+    if (Array.isArray(parsed?.deletedMeterNumbers)) {
+      parsed.deletedMeterNumbers.forEach((m: unknown) => {
+        if (typeof m === "string" && m.trim()) deletedServerMeterNumbers.add(m.trim().toUpperCase());
+      });
+    }
+
     if (Array.isArray(parsed?.staff)) {
       parsed.staff.forEach((sr: MobileReader) => {
         if (!sr || (!sr.id && !sr.username && !sr.name)) return;
@@ -6040,7 +6451,7 @@ function loadPortalSyncStore(): void {
 
     if (Array.isArray(parsed?.mobileReadings)) {
       parsed.mobileReadings.forEach((mr: MobileReadingSubmission) => {
-        if (!mr || !mr.id) return;
+        if (!mr || !mr.id || isReadingDeletedServer(mr.id)) return;
         const idx = pendingMobileReadings.findIndex(x => x.id === mr.id);
         if (idx >= 0) {
           pendingMobileReadings[idx] = { ...pendingMobileReadings[idx], ...mr };
@@ -6054,6 +6465,7 @@ function loadPortalSyncStore(): void {
       parsed.meters.forEach((m: SyncedWaterMeter) => {
         if (!m || !m.meterNumber) return;
         const cleanNum = String(m.meterNumber).trim().toUpperCase();
+        if (isMeterDeletedServer(cleanNum)) return;
         const idx = syncedMeters.findIndex(x => x.meterNumber.toUpperCase() === cleanNum);
         if (idx >= 0) {
           syncedMeters[idx] = { ...syncedMeters[idx], ...m, meterNumber: cleanNum };
@@ -6065,7 +6477,7 @@ function loadPortalSyncStore(): void {
 
     if (Array.isArray(parsed?.consumers) && parsed.consumers.length > 0) {
       parsed.consumers.forEach((pc: MobileConsumerSync) => {
-        if (!pc || !pc.name) return;
+        if (!pc || !pc.name || isConsumerDeletedServer(pc)) return;
         const pcEmail = (pc.email || "").trim().toLowerCase();
         const pcAcc = (pc.accountNumber || "").trim().toUpperCase();
         const pcUid = (pc.linkedUserId || "").trim();
@@ -7011,7 +7423,8 @@ let serverTotalScanCycles = 0;
 
 function reconcileConsumerDisconnectionStateServer(
   consumer: MobileConsumerSync,
-  preFilteredAccountBills?: any[]
+  preFilteredAccountBills?: any[],
+  options?: { ledgerConfirmed?: boolean }
 ): { changed: boolean; daysOverdue: number; unpaidCycles: number; totalOverdueAmount: number; transition?: "updated_to_disconnection" | "restored_to_active" } {
   if (
     !consumer ||
@@ -7030,7 +7443,12 @@ function reconcileConsumerDisconnectionStateServer(
   }
 
   const accUpper = String(consumer.accountNumber).replace(/^#/, "").trim().toUpperCase();
-  const sourceBills = preFilteredAccountBills || Array.from(reconciledBillingRecords.values());
+  const allServerBills = Array.from(reconciledBillingRecords.values());
+  const hasAnyStoredRecordForAcc = allServerBills.some(
+    (b) => b && String(b.accountNumber || "").replace(/^#/, "").trim().toUpperCase() === accUpper
+  );
+  const ledgerIsConfirmed = Boolean(options?.ledgerConfirmed || hasAnyStoredRecordForAcc);
+  const sourceBills = preFilteredAccountBills || allServerBills;
   const accountIssuedBills = sourceBills.filter((b) => {
     if (
       !b ||
@@ -7097,12 +7515,7 @@ function reconcileConsumerDisconnectionStateServer(
     changed = true;
   }
 
-  const isExtensionActive = Boolean(
-    consumer.extensionStatus === "approved" &&
-      consumer.extensionGrantedUntil &&
-      !isNaN(new Date(consumer.extensionGrantedUntil).getTime()) &&
-      new Date(consumer.extensionGrantedUntil).getTime() >= new Date().setHours(0, 0, 0, 0)
-  );
+  const isExtensionActive = isConsumerExtensionActiveServer(consumer, now);
 
   // Never flag zero-balance, non-overdue, or < 2 genuinely overdue cycles as Disconnection Notice!
   let isExceeded = false;
@@ -7139,12 +7552,12 @@ function reconcileConsumerDisconnectionStateServer(
     // Only restore an existing Disconnection Notice if full bill ledger is hydrated and genuinely settled / partial
     const expectedUnpaidCycles = Number(consumer.unpaidCyclesCount || 0);
     const missingFullBillLedger =
-      accountIssuedBills.length === 0 ||
-      (expectedUnpaidCycles >= 2 && accountIssuedBills.length < expectedUnpaidCycles);
+      !ledgerIsConfirmed &&
+      (accountIssuedBills.length === 0 ||
+        (expectedUnpaidCycles >= 2 && accountIssuedBills.length < expectedUnpaidCycles));
     const hasKnownZeroBalance =
       Number(consumer.outstandingBalance || 0) <= 0.5 &&
-      expectedUnpaidCycles === 0 &&
-      !consumer.disconnectionNoticeDate;
+      (ledgerIsConfirmed || (expectedUnpaidCycles === 0 && !consumer.disconnectionNoticeDate));
     if (isCurrentlyNotice && missingFullBillLedger && !hasKnownZeroBalance) {
       return { changed, daysOverdue: maxDaysOverdue, unpaidCycles: overdueCycles || expectedUnpaidCycles, totalOverdueAmount };
     }
@@ -7158,7 +7571,7 @@ function reconcileConsumerDisconnectionStateServer(
       });
     }
     // Balance is zero/settled, partial payment halted notice, or fewer than 2 overdue cycles
-    if (isCurrentlyNotice && (accountIssuedBills.length > 0 || hasKnownZeroBalance)) {
+    if (isCurrentlyNotice && (accountIssuedBills.length > 0 || ledgerIsConfirmed || hasKnownZeroBalance)) {
       consumer.status = "active";
       consumer.statusUpdatedAt = new Date().toISOString();
       consumer.disconnectionNoticeDate = undefined;
@@ -7291,7 +7704,7 @@ app.post(["/api/services/scan-grace-period", "/api/services/scan-grace-period/ru
   });
 });
 
-// Periodic ping keepalive every 20 seconds so cloud reverse proxies (e.g. Cloud Run, Nginx) do not drop idle WebSocket sessions
+// Periodic ping keepalive every 20 seconds so cloud reverse proxies (e.g. Render, Cloud Run, Nginx) do not drop idle WebSocket sessions
 const pingInterval = setInterval(() => {
   for (const client of clients) {
     if (client.readyState === WebSocket.OPEN) {
@@ -7300,8 +7713,10 @@ const pingInterval = setInterval(() => {
         // Also send application-level heartbeat JSON data frame
         client.send(JSON.stringify({ type: "system:heartbeat", timestamp: Date.now() }));
       } catch {
-        // ignore socket errors during ping
+        clients.delete(client);
       }
+    } else if (client.readyState === WebSocket.CLOSED || client.readyState === WebSocket.CLOSING) {
+      clients.delete(client);
     }
   }
 }, 20000);
@@ -7332,6 +7747,7 @@ function getEffectivePublicMeters(): SyncedWaterMeter[] {
   syncedMeters.forEach(m => {
     if (!m || !m.meterNumber) return;
     const tag = String(m.meterNumber).trim().toUpperCase();
+    if (isMeterDeletedServer(tag)) return;
     byTag.set(tag, {
       meterNumber: tag,
       brand: m.brand || "EVER",
@@ -7347,7 +7763,7 @@ function getEffectivePublicMeters(): SyncedWaterMeter[] {
 
   syncedConsumers.filter(isValidatedConsumerForReader).forEach(c => {
     const tag = String(c.meterNumber || "").trim().toUpperCase();
-    if (!tag) return;
+    if (!tag || tag === "UNASSIGNED" || isMeterDeletedServer(tag)) return;
     const baseline = resolveConsumerBaselineServer(c.accountNumber, tag);
     const existing = byTag.get(tag);
     if (!existing) {
@@ -7445,6 +7861,7 @@ app.post("/api/meters/reconcile", (req, res) => {
     for (const im of incoming) {
       if (!im || !im.meterNumber) continue;
       const cleanNum = String(im.meterNumber).trim().toUpperCase();
+      if (isMeterDeletedServer(cleanNum)) continue;
       const rawStatus = String(im.status || "active").trim().toLowerCase();
       const validStatus: SyncedWaterMeter["status"] =
         rawStatus === "damaged" || rawStatus === "maintenance" || rawStatus === "inactive" || rawStatus === "unassigned"
@@ -7488,6 +7905,36 @@ app.post("/api/meters/reconcile", (req, res) => {
     res.json({ success: true, count: meters.length, meters });
   } catch {
     res.json({ success: true, count: syncedMeters.length, meters: syncedMeters });
+  }
+});
+
+// DELETE /api/meters/:meterNumber - Permanently decommission and tombstone a water meter
+app.delete("/api/meters/:meterNumber", (req, res) => {
+  try {
+    const cleanMeterNumber = decodeURIComponent(String(req.params.meterNumber || "")).trim().toUpperCase();
+    if (!cleanMeterNumber) {
+      return res.status(400).json({ success: false, message: "meterNumber is required." });
+    }
+    deletedServerMeterNumbers.add(cleanMeterNumber);
+    const beforeLen = syncedMeters.length;
+    syncedMeters = syncedMeters.filter(m => String(m.meterNumber || "").trim().toUpperCase() !== cleanMeterNumber);
+    syncedConsumers.forEach(c => {
+      if (String(c.meterNumber || "").trim().toUpperCase() === cleanMeterNumber) {
+        c.meterNumber = "UNASSIGNED";
+      }
+    });
+    savePortalSyncStore();
+    broadcast("METER_DELETED", {
+      meterNumber: cleanMeterNumber,
+      message: `Water meter #${cleanMeterNumber} decommissioned and deleted.`,
+    });
+    res.json({
+      success: true,
+      meterNumber: cleanMeterNumber,
+      removed: syncedMeters.length < beforeLen,
+    });
+  } catch {
+    res.status(500).json({ success: false, message: "Failed to delete water meter." });
   }
 });
 
@@ -8933,6 +9380,19 @@ app.post("/api/mobile-bridge/sync", async (_req, res) => {
 
 let isHydratingFromFirestore = false;
 let lastFirestoreHydrationAt = 0;
+let firestoreServerReadCooldownUntil = 0;
+
+function isServerFirestoreReadCooldown(): boolean {
+  return Date.now() < firestoreServerReadCooldownUntil;
+}
+
+function tripServerFirestoreReadCooldown(reason = "HTTP 429"): void {
+  const alreadyTripped = isServerFirestoreReadCooldown();
+  firestoreServerReadCooldownUntil = Math.max(firestoreServerReadCooldownUntil, Date.now() + 30 * 60 * 1000);
+  if (!alreadyTripped) {
+    console.warn(`[Firestore Sync] Pausing server-side Firestore hydration for 30 minutes (${reason}).`);
+  }
+}
 
 function getServerFirebaseConfig(): { projectId: string; firestoreDatabaseId: string; apiKey: string } | null {
   try {
@@ -8998,6 +9458,7 @@ function decodeFirestoreRestDocServer(docObj: any): Record<string, any> | null {
 }
 
 async function queryFirestoreCollectionViaRestServer(collectionId: string, maxLimit = 1000): Promise<Record<string, any>[]> {
+  if (isServerFirestoreReadCooldown()) return [];
   const cfg = getServerFirebaseConfig();
   if (!cfg) return [];
   const endpoint = `https://firestore.googleapis.com/v1/projects/${cfg.projectId}/databases/${cfg.firestoreDatabaseId}/documents:runQuery?key=${encodeURIComponent(cfg.apiKey)}`;
@@ -9012,6 +9473,10 @@ async function queryFirestoreCollectionViaRestServer(collectionId: string, maxLi
     }),
     signal: AbortSignal.timeout(12000),
   });
+  if (resp.status === 429) {
+    tripServerFirestoreReadCooldown(`HTTP 429 on ${collectionId}`);
+    return [];
+  }
   if (!resp.ok) return [];
   const rows: any[] = await resp.json();
   if (!Array.isArray(rows)) return [];
@@ -9024,7 +9489,7 @@ async function queryFirestoreCollectionViaRestServer(collectionId: string, maxLi
 }
 
 async function hydrateServerStateFromFirestore(): Promise<void> {
-  if (isHydratingFromFirestore) return;
+  if (isHydratingFromFirestore || isServerFirestoreReadCooldown()) return;
   const cfg = getServerFirebaseConfig();
   if (!cfg) return;
 
@@ -9041,6 +9506,10 @@ async function hydrateServerStateFromFirestore(): Promise<void> {
         method: "GET",
         signal: AbortSignal.timeout(8000),
       });
+      if (tResp.status === 429) {
+        tripServerFirestoreReadCooldown("HTTP 429 on tariff_config");
+        return;
+      }
       if (tResp.ok) {
         const tDoc = decodeFirestoreRestDocServer(await tResp.json());
         if (
@@ -9064,12 +9533,14 @@ async function hydrateServerStateFromFirestore(): Promise<void> {
       // Non-fatal
     }
 
+    if (isServerFirestoreReadCooldown()) return;
+
     // 2. Hydrate canonical readings & billing records from Cloud Firestore
     try {
       const fsReadings = await queryFirestoreCollectionViaRestServer("readings", 1000);
       for (const fsDoc of fsReadings) {
         const id = String(fsDoc?.id || "").trim();
-        if (!id) continue;
+        if (!id || isReadingDeletedServer(id)) continue;
         const normalizedFsDoc: Record<string, any> = { ...fsDoc, id };
         const existing = reconciledBillingRecords.get(id);
         if (!existing) {
@@ -9103,6 +9574,7 @@ async function hydrateServerStateFromFirestore(): Promise<void> {
       const fsConsumers = await queryFirestoreCollectionViaRestServer("consumers", 1000);
       for (const fc of fsConsumers) {
         if (!fc || (!fc.accountNumber && !fc.email && !fc.name && !fc.linkedUserId)) continue;
+        if (isConsumerDeletedServer(fc)) continue;
         const fcAcc = String(fc.accountNumber || "").replace(/^#/, "").trim().toUpperCase();
         const fcEmail = String(fc.email || "").trim().toLowerCase();
         const fcUid = String(fc.linkedUserId || "").trim();
@@ -9265,6 +9737,7 @@ async function hydrateServerStateFromFirestore(): Promise<void> {
         const fuEmail = String(fu.email || "").trim().toLowerCase();
         const fuId = String(fu.id || "").trim();
         const fuAcc = fu.linkedAccountNumber ? String(fu.linkedAccountNumber).replace(/^#/, "").trim().toUpperCase() : "";
+        if (isConsumerDeletedServer({ email: fuEmail, id: fuId, accountNumber: fuAcc })) continue;
         const uIdx = syncedPortalUsers.findIndex(
           (u) => (fuEmail && u.email && u.email.toLowerCase() === fuEmail) || (fuId && u.id === fuId)
         );
@@ -9341,6 +9814,7 @@ async function hydrateServerStateFromFirestore(): Promise<void> {
       for (const fm of fsMeters) {
         if (!fm || !fm.meterNumber) continue;
         const cleanNum = String(fm.meterNumber).trim().toUpperCase();
+        if (isMeterDeletedServer(cleanNum)) continue;
         const mIdx = syncedMeters.findIndex((x) => x.meterNumber.toUpperCase() === cleanNum);
         if (mIdx === -1) {
           syncedMeters.push({ ...(fm as SyncedWaterMeter), meterNumber: cleanNum });
@@ -9423,7 +9897,7 @@ async function hydrateServerStateFromFirestore(): Promise<void> {
   }
 }
 
-// Boot live outbound System Site + Mobile Field Terminal WebSockets & periodic 45s reconciliation AFTER HTTP port is bound
+// Boot live outbound System Site + Mobile Field Terminal WebSockets & periodic 30m Firestore reconciliation AFTER HTTP port is bound
 function startBackgroundPeerBridges() {
   setTimeout(async () => {
     await hydrateServerStateFromFirestore().catch(() => {});
@@ -9433,7 +9907,7 @@ function startBackgroundPeerBridges() {
   }, 1500);
 
   setInterval(() => {
-    if (Date.now() - lastFirestoreHydrationAt >= 180_000) {
+    if (!isServerFirestoreReadCooldown() && Date.now() - lastFirestoreHydrationAt >= 30 * 60_000) {
       hydrateServerStateFromFirestore().catch(() => {});
     }
     if (!mobileBridgeState.wsConnected) {
@@ -10820,6 +11294,10 @@ async function setupServer() {
   } else {
     mountProductionStaticAssets(distPath);
   }
+
+  // Ensure Node HTTP keep-alive timeouts exceed reverse-proxy (Render/Cloudflare/Cloud Run) idle timeouts
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 66_000;
 
   httpServer.on("error", (err) => {
     console.error("[HTTP Server] Listen error:", err);

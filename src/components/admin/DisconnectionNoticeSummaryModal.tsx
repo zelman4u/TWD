@@ -18,6 +18,10 @@ import {
 } from 'lucide-react';
 import { Consumer, MeterReading } from '../../types';
 import { Modal, NotificationModalHeader } from '../ui/Modal';
+import {
+  isConsumerExtensionActive,
+  parseLocalDateEndOfDayMs,
+} from '../../utils/tariffCalculator';
 
 interface DisconnectionNoticeSummaryModalProps {
   isOpen: boolean;
@@ -214,8 +218,10 @@ export const DisconnectionNoticeSummaryModal: React.FC<DisconnectionNoticeSummar
                       </tr>
                     ) : (
                       filteredConsumers.map((c, idx) => {
-                        const hasActiveExt = c.extensionGrantedUntil && new Date(c.extensionGrantedUntil).getTime() > Date.now();
-                        const isExpiredExt = c.extensionGrantedUntil && new Date(c.extensionGrantedUntil).getTime() <= Date.now();
+                        const hasApprovedExt = c.extensionStatus === 'approved' && Boolean(c.extensionGrantedUntil);
+                        const hasActiveExt = isConsumerExtensionActive(c);
+                        const extDeadlineMs = hasApprovedExt ? parseLocalDateEndOfDayMs(c.extensionGrantedUntil) : 0;
+                        const isExpiredExt = hasApprovedExt && extDeadlineMs > 0 && extDeadlineMs < Date.now();
                         const isDisc = c.status === 'disconnected';
 
                         return (

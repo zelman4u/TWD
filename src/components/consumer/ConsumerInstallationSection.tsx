@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { Consumer, User, WaterMeterInstallationRequest } from '../../types';
 import { mockDb } from '../../mockDb';
+import { apiClient } from '../../services/apiClient';
 import { sendRealtimeMessage } from '../../services/realtimeSocket';
 import { useToast } from '../../context/ToastContext';
 import {
@@ -148,7 +149,10 @@ export const ConsumerInstallationSection: React.FC<ConsumerInstallationSectionPr
         linkedUserId: user.id,
       });
 
+      apiClient.createInstallation(newReq).catch(() => {});
+
       sendRealtimeMessage('INSTALLATION_REQUEST_SUBMITTED', {
+        request: newReq,
         applicationNumber: newReq.applicationNumber,
         consumerName: newReq.consumerName,
         preferredDate: newReq.preferredInstallationDate,

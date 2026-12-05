@@ -110,6 +110,7 @@ import {
   getEffectiveRatePerM3,
   getReadingEffectiveBillAmount,
   getReadingTotalAssessment,
+  isConsumerExtensionActive as checkConsumerExtensionActive,
   isOfficialBaselineSchemaConfig,
   isOfficialBillIssued,
   saveActiveTariffConfig,
@@ -131,6 +132,7 @@ import {
   fetchTariffConfigFromFirestore,
   pushIssuedConsumerToFirestore,
   isRealIssuedAccountNumber,
+  isFirestoreReadQuotaExceeded,
   syncDocToFirestore,
   COLLECTIONS
 } from '../services/firebaseDb';
@@ -499,6 +501,8 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
   const announcementsRef = useRef<any[]>([]);
   const lastMetaSyncRef = useRef<number>(0);
   const lastBillingsSyncRef = useRef<number>(0);
+  const lastFirestoreReadingsSyncRef = useRef<number>(0);
+  const lastFirestoreTariffSyncRef = useRef<number>(0);
   const lastReportsSyncRef = useRef<number>(0);
   const lastAccountResolveRef = useRef<number>(0);
   const syncTimeoutRef = useRef<any>(null);
@@ -938,19 +942,24 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
           hasCompletedFirstRemoteBillSyncRef.current = true;
         });
 
-      fetchConsumerReadingsFromFirestore({
-        accountNumber: validAccUpper,
-        meterNumber: recMeterUpper,
-      })
-        .then(fsReadings => {
-          hasCompletedFirestoreReadingsSyncRef.current = true;
-          if (Array.isArray(fsReadings) && fsReadings.length > 0) {
-            mergeRemoteBillsSnapshot(fsReadings);
-          }
+      if (!isFirestoreReadQuotaExceeded() && (!silent || nowMs - lastFirestoreReadingsSyncRef.current >= 90000)) {
+        lastFirestoreReadingsSyncRef.current = nowMs;
+        fetchConsumerReadingsFromFirestore({
+          accountNumber: validAccUpper,
+          meterNumber: recMeterUpper,
         })
-        .catch(() => {
-          hasCompletedFirestoreReadingsSyncRef.current = true;
-        });
+          .then(fsReadings => {
+            hasCompletedFirestoreReadingsSyncRef.current = true;
+            if (Array.isArray(fsReadings) && fsReadings.length > 0) {
+              mergeRemoteBillsSnapshot(fsReadings);
+            }
+          })
+          .catch(() => {
+            hasCompletedFirestoreReadingsSyncRef.current = true;
+          });
+      } else {
+        hasCompletedFirestoreReadingsSyncRef.current = true;
+      }
     }
 
     const localInstallations = filterInstallationRequestsForConsumer(
@@ -1417,11 +1426,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                   accVerifiedReads.length > 0
                     ? evaluateCanonicalAccountDelinquency(accVerifiedReads, mergedForCheck, mergedForCheck.consumerType || 'Residential')
                     : null;
-                const extActiveCheck = Boolean(
-                  mergedForCheck.extensionStatus === 'approved' &&
-                    mergedForCheck.extensionGrantedUntil &&
-                    new Date(mergedForCheck.extensionGrantedUntil).getTime() >= new Date().setHours(0, 0, 0, 0)
-                );
+                const extActiveCheck = checkConsumerExtensionActive(mergedForCheck);
                 if (
                   chosenStatus !== 'disconnected' &&
                   delinqCheck &&
@@ -1524,17 +1529,19 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
 
       const now = Date.now();
       const elapsedSinceResolve = now - lastAccountResolveRef.current;
-      const minInterval = silent ? 30000 : 8000;
+      const minInterval = silent ? 90000 : 12000;
       const shouldRunRemoteResolve = elapsedSinceResolve >= minInterval;
 
       if (shouldRunRemoteResolve) {
         lastAccountResolveRef.current = now;
-        // 1a. Direct Cloud Firestore resolution (works across all devices, browsers, and Vercel deployments)
-        resolveConsumerAccountInFirestore(resolvePayload)
-          .then(fsResolved => {
-            if (fsResolved) applyRemoteResolution(fsResolved);
-          })
-          .catch(() => {});
+        // 1a. Direct Cloud Firestore resolution (skipped cleanly if read quota is in cooldown)
+        if (!isFirestoreReadQuotaExceeded()) {
+          resolveConsumerAccountInFirestore(resolvePayload)
+            .then(fsResolved => {
+              if (fsResolved) applyRemoteResolution(fsResolved);
+            })
+            .catch(() => {});
+        }
 
         // 1b. Authoritative account & notification resolution against backend API
         safeBackendFetch('/api/consumers/resolve-account', {
@@ -1904,10 +1911,20 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
         const issuedBills = canonicalDelinquency.issuedBills;
         const unpaidList = canonicalDelinquency.unpaidBills;
 
+        const hasCompletedAllBillSyncsPre =
+          hasCompletedFirstRemoteBillSyncRef.current && hasCompletedFirestoreReadingsSyncRef.current;
+        const expectedCyclesPre = Number(record.unpaidCyclesCount || 0);
+        const missingExpectedPre =
+          issuedBills.length === 0 || (expectedCyclesPre >= 2 && issuedBills.length < expectedCyclesPre);
+
         // Keep consumerRecord.outstandingBalance strictly synchronized with canonical remaining balances across issued bills
         if (issuedBills.length > 0 && hasValidAccId) {
           const canonicalAccountBal = canonicalDelinquency.outstandingBalance;
-          if (Math.abs((record.outstandingBalance || 0) - canonicalAccountBal) > 0.009) {
+          const allowOverwriteBal =
+            hasCompletedAllBillSyncsPre ||
+            !missingExpectedPre ||
+            canonicalAccountBal >= (record.outstandingBalance || 0);
+          if (allowOverwriteBal && Math.abs((record.outstandingBalance || 0) - canonicalAccountBal) > 0.009) {
             record = { ...record, outstandingBalance: canonicalAccountBal };
             shouldCommitRecordAtEnd = true;
           }
@@ -1994,11 +2011,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
         const has2MonthsOverdue = canonicalDelinquency.isGracePeriodNoticeEligible;
 
         // Extension check: if consumer has an active extension granted, notice is deferred
-        const isExtensionActive = Boolean(
-          record.extensionGrantedUntil &&
-          new Date(record.extensionGrantedUntil).getTime() >= new Date().setHours(0, 0, 0, 0) &&
-          record.extensionStatus === 'approved'
-        );
+        const isExtensionActive = checkConsumerExtensionActive(record);
 
         const isCurrentlyNotice = record.status === 'Disconnection Notice' || (record.status as string) === 'disconnection_notice';
         const hasCompletedAllBillSyncs =
@@ -2019,8 +2032,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
             (hasCompletedAllBillSyncs &&
               !missingExpectedBillLedger &&
               issuedBills.length > 0 &&
-              !has2MonthsOverdue &&
-              canonicalDelinquency.overdueBills.length === 0));
+              !has2MonthsOverdue));
 
         if (shouldAutoRestoreNotice) {
           const restoredIso = new Date().toISOString();
@@ -2074,6 +2086,21 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
         if (shouldCommitRecordAtEnd && JSON.stringify(consumerRecordRef.current) !== JSON.stringify(record)) {
           consumerRecordRef.current = record;
           setConsumerRecord(record);
+          const normRecAcc = (record.accountNumber || '').replace(/^#/, '').trim().toUpperCase();
+          if (normRecAcc) {
+            const currLocalList = mockDb.getConsumers();
+            let changedLocal = false;
+            const nextLocalList = currLocalList.map(c => {
+              if ((c.accountNumber || '').replace(/^#/, '').trim().toUpperCase() === normRecAcc) {
+                changedLocal = true;
+                return { ...c, ...record };
+              }
+              return c;
+            });
+            if (changedLocal) {
+              mockDb.saveConsumers(nextLocalList);
+            }
+          }
         }
 
         if (has2MonthsOverdue && unpaidList.length > 0 && !isExtensionActive && record.status !== 'disconnected') {
@@ -2087,8 +2114,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
           );
           if (!hasDisconnectionAlert) {
             const primaryOverdue = unpaidList[0];
-            const gross = calculateCostOf(primaryOverdue, record.consumerType);
-            const net = Math.max(0, gross - (primaryOverdue.paidAmount || 0));
+            const net = getCanonicalBillSettlement(primaryOverdue, record.consumerType).remainingBalance;
             mockDb.addNotification({
               accountNumber: record.accountNumber,
               consumerId: record.id,
@@ -2161,21 +2187,24 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
           })
           .catch(() => {});
 
-        fetchTariffConfigFromFirestore()
-          .then(fsTariff => {
-            if (fsTariff && isOfficialBaselineSchemaConfig(fsTariff as any)) {
-              const cur = getActiveTariffConfig();
-              const fsVer = Number(fsTariff.version || 0);
-              const curVer = Number(cur?.version || 0);
-              const fsTs = new Date(fsTariff.updatedAt || 0).getTime();
-              const curTs = new Date(cur?.updatedAt || 0).getTime();
-              if (fsVer > curVer || (fsVer === curVer && fsTs > curTs)) {
-                saveActiveTariffConfig(fsTariff as WaterTariffConfig);
-                setActiveTariff(fsTariff as WaterTariffConfig);
+        if (!isFirestoreReadQuotaExceeded() && (!silent || nowMs - lastFirestoreTariffSyncRef.current >= 120000)) {
+          lastFirestoreTariffSyncRef.current = nowMs;
+          fetchTariffConfigFromFirestore()
+            .then(fsTariff => {
+              if (fsTariff && isOfficialBaselineSchemaConfig(fsTariff as any)) {
+                const cur = getActiveTariffConfig();
+                const fsVer = Number(fsTariff.version || 0);
+                const curVer = Number(cur?.version || 0);
+                const fsTs = new Date(fsTariff.updatedAt || 0).getTime();
+                const curTs = new Date(cur?.updatedAt || 0).getTime();
+                if (fsVer > curVer || (fsVer === curVer && fsTs > curTs)) {
+                  saveActiveTariffConfig(fsTariff as WaterTariffConfig);
+                  setActiveTariff(fsTariff as WaterTariffConfig);
+                }
               }
-            }
-          })
-          .catch(() => {});
+            })
+            .catch(() => {});
+        }
       }
 
       setLastSyncTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
@@ -3026,11 +3055,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
 
   // Guard Disconnection Notice display strictly against zero-balance or active extensions,
   // while keeping header status badge in lockstep with canonical delinquent billing cycles
-  const isConsumerExtensionActive = Boolean(
-    consumerRecord?.extensionGrantedUntil &&
-      new Date(consumerRecord.extensionGrantedUntil).getTime() >= new Date().setHours(0, 0, 0, 0) &&
-      consumerRecord.extensionStatus === 'approved'
-  );
+  const isConsumerExtensionActive = checkConsumerExtensionActive(consumerRecord);
   const isNoticeDerivedFromBills = Boolean(
     consumerRecord &&
       consumerRecord.status !== 'disconnected' &&
@@ -3044,8 +3069,8 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
       !isConsumerExtensionActive &&
       (isNoticeDerivedFromBills ||
         ((consumerRecord.status === 'Disconnection Notice' || (consumerRecord.status as string) === 'disconnection_notice') &&
-          ((outstandingSum > 0.5 && overdueBills.length > 0) ||
-            (!hasCompletedFirstRemoteBillSyncRef.current && Number(consumerRecord.outstandingBalance || 0) > 0.5))))
+          !hasCompletedFirstRemoteBillSyncRef.current &&
+          Number(consumerRecord.outstandingBalance || 0) > 0.5))
   );
 
   // Trend vs Previous Month & Problem / Leak Detection
@@ -8683,21 +8708,33 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
           onSuccess={(updatedReading) => {
             setSpotlightReading(updatedReading);
             setReceiptDetailModal(updatedReading);
-            const allLocalR = mockDb.getReadings().filter(r => r.accountNumber === consumerRecord.accountNumber);
+            const cleanTargetAcc = String(consumerRecord.accountNumber || '').replace(/^#/, '').trim().toUpperCase();
+            const allMockR = mockDb.getReadings();
+            const allLocalR = allMockR
+              .filter(r => r && r.status === 'verified' && String(r.accountNumber || '').replace(/^#/, '').trim().toUpperCase() === cleanTargetAcc)
+              .sort(compareReadingsCanonical);
             setReadings(allLocalR);
             readingsRef.current = allLocalR;
             setConsumerRecord(prev => {
-              const currentBal = computeAccountOutstandingBalance(mockDb.getReadings(), prev.accountNumber, prev.consumerType);
+              const currentBal = computeAccountOutstandingBalance(allMockR, prev.accountNumber, prev.consumerType);
+              const delinqAfter = evaluateCanonicalAccountDelinquency(allLocalR, prev, prev.consumerType);
+              const canRestoreActive =
+                prev.status !== 'disconnected' &&
+                (currentBal <= 0.5 || delinqAfter.hasPartialGoodwill || !delinqAfter.isGracePeriodNoticeEligible);
               const next: Consumer = {
                 ...prev,
-                status: 'active',
-                statusUpdatedAt: new Date().toISOString(),
                 outstandingBalance: currentBal,
-                disconnectionNoticeDate: undefined,
-                disconnectionCutoffDate: undefined,
-                blockReason: undefined,
-                gracePeriodOverdueDays: 0,
-                unpaidCyclesCount: 0,
+                ...(canRestoreActive
+                  ? {
+                      status: 'active',
+                      statusUpdatedAt: new Date().toISOString(),
+                      disconnectionNoticeDate: undefined,
+                      disconnectionCutoffDate: undefined,
+                      blockReason: undefined,
+                      gracePeriodOverdueDays: 0,
+                      unpaidCyclesCount: 0,
+                    }
+                  : {}),
               };
               consumerRecordRef.current = next;
               return next;
@@ -8713,21 +8750,33 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
               reference: receipt.orNumber,
               date: receipt.paymentDate
             });
-            const allLocalR = mockDb.getReadings().filter(r => r.accountNumber === consumerRecord.accountNumber);
+            const cleanTargetAcc = String(consumerRecord.accountNumber || '').replace(/^#/, '').trim().toUpperCase();
+            const allMockR = mockDb.getReadings();
+            const allLocalR = allMockR
+              .filter(r => r && r.status === 'verified' && String(r.accountNumber || '').replace(/^#/, '').trim().toUpperCase() === cleanTargetAcc)
+              .sort(compareReadingsCanonical);
             setReadings(allLocalR);
             readingsRef.current = allLocalR;
             setConsumerRecord(prev => {
-              const currentBal = computeAccountOutstandingBalance(mockDb.getReadings(), prev.accountNumber, prev.consumerType);
+              const currentBal = computeAccountOutstandingBalance(allMockR, prev.accountNumber, prev.consumerType);
+              const delinqAfter = evaluateCanonicalAccountDelinquency(allLocalR, prev, prev.consumerType);
+              const canRestoreActive =
+                prev.status !== 'disconnected' &&
+                (currentBal <= 0.5 || delinqAfter.hasPartialGoodwill || !delinqAfter.isGracePeriodNoticeEligible);
               const next: Consumer = {
                 ...prev,
-                status: 'active',
-                statusUpdatedAt: new Date().toISOString(),
                 outstandingBalance: currentBal,
-                disconnectionNoticeDate: undefined,
-                disconnectionCutoffDate: undefined,
-                blockReason: undefined,
-                gracePeriodOverdueDays: 0,
-                unpaidCyclesCount: 0,
+                ...(canRestoreActive
+                  ? {
+                      status: 'active',
+                      statusUpdatedAt: new Date().toISOString(),
+                      disconnectionNoticeDate: undefined,
+                      disconnectionCutoffDate: undefined,
+                      blockReason: undefined,
+                      gracePeriodOverdueDays: 0,
+                      unpaidCyclesCount: 0,
+                    }
+                  : {}),
               };
               consumerRecordRef.current = next;
               return next;

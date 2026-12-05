@@ -174,11 +174,41 @@ export function sendRealtimeMessage(type: string, payload?: any): boolean {
   return deliveredLocally;
 }
 
+let isProbingEndpoint = false;
+let lastWsFailureAt = 0;
+
 /**
- * Connects or reconnects the WebSocket client with exponential backoff & jitter
+ * Verifies the WebSocket broker endpoint is reachable over HTTP before opening
+ * a raw WebSocket handshake during recovery, avoiding noisy browser WS failure storms
+ * when DNS/network drops or Render is cold-restarting.
  */
-function connect() {
-  if (isManuallyClosed) return;
+async function probeWsEndpointReady(): Promise<boolean> {
+  if (typeof window === 'undefined' || typeof fetch !== 'function') return false;
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return false;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4500);
+    const res = await fetch('/ws', {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (!res.ok) return false;
+    const ct = res.headers.get('content-type') || '';
+    if (!ct.toLowerCase().includes('application/json')) return false;
+    const data = await res.json().catch(() => null);
+    return Boolean(data && data.websocket !== false);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Connects or reconnects the WebSocket client with pre-flight reachability check & exponential backoff
+ */
+async function connect() {
+  if (isManuallyClosed || isProbingEndpoint) return;
 
   // Do not attempt to establish WebSocket connections while offline
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -196,10 +226,23 @@ function connect() {
     return;
   }
 
-  // If too many consecutive failures occurred, pause until visibility change or online event
-  if (reconnectAttempts > 15) {
+  // Cap consecutive reconnect attempts cleanly (BroadcastChannel + HTTP sync keep data fresh)
+  if (reconnectAttempts >= 6) {
     updateState('disconnected');
     return;
+  }
+
+  // After any previous failure, verify DNS/TLS/proxy reachability via HTTP /ws first before calling new WebSocket()
+  if (reconnectAttempts > 0) {
+    isProbingEndpoint = true;
+    const reachable = await probeWsEndpointReady();
+    isProbingEndpoint = false;
+    if (!reachable) {
+      lastWsFailureAt = Date.now();
+      updateState('reconnecting');
+      scheduleReconnect();
+      return;
+    }
   }
 
   updateState(reconnectAttempts > 0 ? 'reconnecting' : 'connecting');
@@ -210,6 +253,7 @@ function connect() {
 
     ws.onopen = () => {
       reconnectAttempts = 0;
+      lastWsFailureAt = 0;
       lastHeartbeatPongTime = Date.now();
       updateState('connected');
       flushOutboundQueue();
@@ -246,6 +290,7 @@ function connect() {
     ws.onclose = () => {
       stopHeartbeat();
       activeSocket = null;
+      lastWsFailureAt = Date.now();
 
       if (!isManuallyClosed) {
         updateState('reconnecting');
@@ -255,12 +300,13 @@ function connect() {
       }
     };
   } catch {
+    lastWsFailureAt = Date.now();
     scheduleReconnect();
   }
 }
 
 /**
- * Schedules a reconnection attempt with exponential backoff and jitter (capped at 60s on proxied/serverless hosts)
+ * Schedules a reconnection attempt with exponential backoff and jitter (capped at 60s, max 6 retries)
  */
 function scheduleReconnect() {
   if (reconnectTimer) clearTimeout(reconnectTimer);
@@ -272,16 +318,15 @@ function scheduleReconnect() {
   }
 
   reconnectAttempts++;
-  if (reconnectAttempts > 15) {
+  if (reconnectAttempts >= 6) {
     updateState('disconnected');
     return;
   }
 
-  const maxDelay = reconnectAttempts > 5 ? 60000 : 20000;
-  const backoff = Math.min(2000 * Math.pow(1.8, Math.min(reconnectAttempts, 8)) + Math.random() * 800, maxDelay);
+  const backoff = Math.min(5000 * Math.pow(2, Math.min(reconnectAttempts - 1, 4)) + Math.random() * 1000, 60000);
 
   reconnectTimer = setTimeout(() => {
-    connect();
+    void connect();
   }, backoff);
 }
 
@@ -328,8 +373,8 @@ if (typeof window !== 'undefined') {
     if (!getRealtimeSocketUrl()) return;
     if (!activeSocket || activeSocket.readyState !== WebSocket.OPEN) {
       if (reconnectTimer) clearTimeout(reconnectTimer);
-      reconnectAttempts = 0;
-      connect();
+      reconnectAttempts = 1; // Run pre-flight /ws probe before opening raw socket on network restore
+      void connect();
     }
   });
 
@@ -342,8 +387,10 @@ if (typeof window !== 'undefined') {
     if (!getRealtimeSocketUrl()) return;
     if (document.visibilityState === 'visible') {
       if (!activeSocket || activeSocket.readyState !== WebSocket.OPEN) {
+        if (Date.now() - lastWsFailureAt < 20000) return;
         if (reconnectTimer) clearTimeout(reconnectTimer);
-        connect();
+        if (reconnectAttempts >= 6) reconnectAttempts = 1;
+        void connect();
       }
     }
   });
@@ -361,7 +408,7 @@ export function initRealtimeSocket(onMessage: (data: WebSocketMessage) => void):
 
   // If not currently connected or connecting, start connection
   if (!activeSocket || activeSocket.readyState === WebSocket.CLOSED) {
-    connect();
+    void connect();
   }
 
   return () => {

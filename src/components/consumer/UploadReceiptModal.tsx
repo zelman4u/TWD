@@ -32,6 +32,7 @@ import { sendRealtimeMessage } from '../../services/realtimeSocket';
 import {
   getCanonicalBillSettlement,
   computeAccountOutstandingBalance,
+  evaluateCanonicalAccountDelinquency,
   OFFICIAL_TARIFF_BASELINE_SCHEMA,
   computeDefaultDueDate,
   allocatePaymentOldestFirst,
@@ -96,10 +97,12 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  const cleanConsumerAcc = String(consumerRecord.accountNumber || '').replace(/^#/, '').trim().toUpperCase();
+
   // Available unpaid/partial readings (safely guarded with array fallback)
   const safeAllReadings = Array.isArray(allReadings) && allReadings.length > 0 
     ? allReadings 
-    : (reading ? [reading] : mockDb.getReadings().filter(r => r.accountNumber === consumerRecord.accountNumber));
+    : (reading ? [reading] : mockDb.getReadings().filter(r => r && String(r.accountNumber || '').replace(/^#/, '').trim().toUpperCase() === cleanConsumerAcc));
 
   const unpaidReadings = safeAllReadings.filter(
     r => r && r.status !== 'cancelled' && getCanonicalBillSettlement(r, consumerRecord.consumerType).hasOutstandingBalance
@@ -414,17 +417,20 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
       let updatedConsumerObj: Consumer | null = null;
       const nowPayIso = new Date().toISOString();
       const updatedConsumers = mockDb.getConsumers().map(c => {
-        if (c.accountNumber === consumerRecord.accountNumber) {
+        if (String(c.accountNumber || '').replace(/^#/, '').trim().toUpperCase() === cleanConsumerAcc) {
+          const evalAfter = evaluateCanonicalAccountDelinquency(updatedReadings, c, c.consumerType);
           const isNoticeOrBlocked =
             c.status === 'Disconnection Notice' ||
             (c.status as string) === 'disconnection_notice' ||
-            (c.status === 'blocked' && newTotalArrears <= 0.5);
+            c.status === 'blocked';
+          const shouldRestore =
+            isNoticeOrBlocked &&
+            (newTotalArrears <= 0.5 || evalAfter.hasPartialGoodwill || !evalAfter.isGracePeriodNoticeEligible);
           const nextC: Consumer = {
             ...c,
             outstandingBalance: newTotalArrears,
-            // When payment (partial or full) is recorded, halt any disconnection notice and restore to 'active'
-            status: isNoticeOrBlocked ? 'active' : c.status,
-            ...(isNoticeOrBlocked
+            status: shouldRestore ? 'active' : c.status,
+            ...(shouldRestore
               ? {
                   statusUpdatedAt: nowPayIso,
                   disconnectionNoticeDate: undefined,
@@ -479,14 +485,28 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
         `Validated physical cashier receipt (OR #${cleanOr}) for ${activeReading.billingPeriod}. Paid: ₱${numericPayment.toFixed(2)}, Remaining Balance: ₱${newRemainingBalance.toFixed(2)}, Account Outstanding: ₱${newTotalArrears.toFixed(2)}.`
       );
 
-      // Find updated reading object
-      const syncSafeItem = stripOversizedImagesForSync(updatedItem);
+      // Collect all reading snapshots modified for this account (multi-bill allocations + receipt metadata)
+      const modifiedReadingIds = new Set<string>([
+        String(activeReading.id),
+        ...allocResult.allocations.map(a => String(a.readingId)),
+      ]);
+      const syncSafeModifiedReadings = stripOversizedImagesForSync(
+        updatedReadings.filter(
+          r =>
+            r &&
+            (modifiedReadingIds.has(String(r.id)) ||
+              String(r.accountNumber || '').replace(/^#/, '').trim().toUpperCase() === cleanConsumerAcc)
+        )
+      );
+      const syncSafeItem =
+        syncSafeModifiedReadings.find(r => String(r.id) === String(updatedItem.id)) ||
+        stripOversizedImagesForSync([updatedItem])[0];
 
       // 5. Reconcile immediately with Backend API + Realtime WebSocket so Admin & Consumer portals stay 100% in sync
       apiClient
         .reconcileBillings(
           {
-            readings: [syncSafeItem],
+            readings: syncSafeModifiedReadings.length > 0 ? syncSafeModifiedReadings : [syncSafeItem],
             accountNumber: consumerRecord.accountNumber,
           },
           { skipLogging: true }
@@ -515,7 +535,7 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
         outstandingBalance: newTotalArrears,
         isPartial: !isFullSettlement,
         paymentDate,
-        readings: [syncSafeItem],
+        readings: syncSafeModifiedReadings.length > 0 ? syncSafeModifiedReadings : [syncSafeItem],
         reading: syncSafeItem,
         consumer: updatedConsumerObj || { ...consumerRecord, outstandingBalance: newTotalArrears },
         notification: createdNotif,

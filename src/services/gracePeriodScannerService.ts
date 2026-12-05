@@ -9,6 +9,8 @@ import { pushIssuedConsumerToFirestore } from './firebaseDb';
 import {
   isOfficialBillIssued,
   evaluateCanonicalAccountDelinquency,
+  parseLocalDateEndOfDayMs,
+  isConsumerExtensionActive,
 } from '../utils/tariffCalculator';
 import { Consumer, MeterReading, AuditLog } from '../types';
 
@@ -224,12 +226,15 @@ export function scanAndUpdateAccounts(options?: { forceAllConsumers?: boolean })
 
     if (evalResult.isExceeded) {
       const nowMs = Date.now();
-      const hasExtension = Boolean(consumer.extensionGrantedUntil);
-      const extDateMs = consumer.extensionGrantedUntil ? new Date(consumer.extensionGrantedUntil).getTime() : 0;
-      const isExtensionActive = hasExtension && extDateMs > nowMs;
-      const isExtensionExpired = hasExtension && extDateMs <= nowMs;
+      const hasApprovedExtension =
+        consumer.extensionStatus === 'approved' && Boolean(consumer.extensionGrantedUntil);
+      const extDeadlineMs = hasApprovedExtension
+        ? parseLocalDateEndOfDayMs(consumer.extensionGrantedUntil)
+        : 0;
+      const isExtensionActive = isConsumerExtensionActive(consumer, nowMs);
+      const isExtensionExpired = hasApprovedExtension && extDeadlineMs > 0 && extDeadlineMs < nowMs;
 
-      // If consumer had an extension and STILL did not pay after extension expired -> DISCONNECT
+      // If consumer had an approved extension and STILL did not pay after extension expired -> DISCONNECT
       if (isExtensionExpired) {
         hasConsumerChanges = true;
         const discDate = new Date().toISOString();
@@ -601,7 +606,10 @@ export function grantAccountExtension(
   adminName: string
 ): { success: boolean; message: string; updatedConsumer?: Consumer } {
   const consumers = mockDb.getConsumers();
-  const index = consumers.findIndex(c => c.accountNumber === accountNumber);
+  const normTarget = String(accountNumber || '').replace(/^#/, '').trim().toUpperCase();
+  const index = consumers.findIndex(
+    c => String(c.accountNumber || '').replace(/^#/, '').trim().toUpperCase() === normTarget
+  );
   if (index === -1) {
     return { success: false, message: `Account #${accountNumber} not found.` };
   }
@@ -666,7 +674,10 @@ export function requestAccountExtension(
   extensionReason: string
 ): { success: boolean; message: string; updatedConsumer?: Consumer } {
   const consumers = mockDb.getConsumers();
-  const index = consumers.findIndex(c => c.accountNumber === accountNumber);
+  const normTarget = String(accountNumber || '').replace(/^#/, '').trim().toUpperCase();
+  const index = consumers.findIndex(
+    c => String(c.accountNumber || '').replace(/^#/, '').trim().toUpperCase() === normTarget
+  );
   if (index === -1) {
     return { success: false, message: `Account #${accountNumber} not found.` };
   }
@@ -679,7 +690,7 @@ export function requestAccountExtension(
     extensionReason,
     extensionRequestedAt: new Date().toISOString(),
     extensionStatus: 'pending',
-    extensionGrantedUntil: proposedDate,
+    extensionGrantedUntil: undefined,
     statusUpdatedAt: new Date().toISOString(),
   };
 
@@ -718,7 +729,10 @@ export function disconnectAccount(
   reason: string = 'Non-payment of delinquent water bill'
 ): { success: boolean; message: string; updatedConsumer?: Consumer } {
   const consumers = mockDb.getConsumers();
-  const index = consumers.findIndex(c => c.accountNumber === accountNumber);
+  const normTarget = String(accountNumber || '').replace(/^#/, '').trim().toUpperCase();
+  const index = consumers.findIndex(
+    c => String(c.accountNumber || '').replace(/^#/, '').trim().toUpperCase() === normTarget
+  );
   if (index === -1) {
     return { success: false, message: `Account #${accountNumber} not found.` };
   }
@@ -741,17 +755,34 @@ export function disconnectAccount(
   pushIssuedConsumerToFirestore(updated, undefined, undefined, false).catch(() => {});
 
   // Update water meter status to inactive
+  const updatedMetersList: any[] = [];
   const meters = mockDb.getMeters().map(m => {
-    if (m.linkedAccountNumber === accountNumber || m.meterNumber === consumer.meterNumber) {
-      return {
+    const mAcc = String(m.linkedAccountNumber || '').replace(/^#/, '').trim().toUpperCase();
+    const mNum = String(m.meterNumber || '').trim().toUpperCase();
+    if ((normTarget && mAcc === normTarget) || (consumer.meterNumber && mNum === String(consumer.meterNumber).trim().toUpperCase())) {
+      const nextM = {
         ...m,
         status: 'inactive' as const,
+        statusUpdatedAt: now,
         remarks: `Disconnected due to unpaid balance on ${new Date().toLocaleDateString('en-US')}`
       };
+      updatedMetersList.push(nextM);
+      return nextM;
     }
     return m;
   });
   mockDb.saveMeters(meters);
+  if (updatedMetersList.length > 0) {
+    apiClient.reconcileMeters(updatedMetersList).catch(() => {});
+    updatedMetersList.forEach(um => {
+      apiClient.syncMeterStatus(um.meterNumber, {
+        status: 'inactive',
+        remarks: um.remarks,
+        updatedBy: adminName,
+        linkedAccountNumber: updated.accountNumber,
+      }).catch(() => {});
+    });
+  }
 
   mockDb.addNotification({
     accountNumber: consumer.accountNumber,
@@ -793,16 +824,20 @@ export function reconnectAccount(
   adminName: string
 ): { success: boolean; message: string; updatedConsumer?: Consumer } {
   const consumers = mockDb.getConsumers();
-  const index = consumers.findIndex(c => c.accountNumber === accountNumber);
+  const normTarget = String(accountNumber || '').replace(/^#/, '').trim().toUpperCase();
+  const index = consumers.findIndex(
+    c => String(c.accountNumber || '').replace(/^#/, '').trim().toUpperCase() === normTarget
+  );
   if (index === -1) {
     return { success: false, message: `Account #${accountNumber} not found.` };
   }
   const consumer = consumers[index];
+  const now = new Date().toISOString();
 
   const updated: Consumer = {
     ...consumer,
     status: 'active',
-    statusUpdatedAt: new Date().toISOString(),
+    statusUpdatedAt: now,
     isDisconnected: false,
     disconnectedAt: undefined,
     blockReason: undefined,
@@ -810,7 +845,8 @@ export function reconnectAccount(
     disconnectionCutoffDate: undefined,
     gracePeriodOverdueDays: 0,
     unpaidCyclesCount: 0,
-    extensionGrantedUntil: undefined
+    extensionGrantedUntil: undefined,
+    extensionStatus: undefined,
   };
 
   consumers[index] = updated;
@@ -819,17 +855,34 @@ export function reconnectAccount(
   pushIssuedConsumerToFirestore(updated, undefined, undefined, false).catch(() => {});
 
   // Update water meter status to active
+  const updatedMetersList: any[] = [];
   const meters = mockDb.getMeters().map(m => {
-    if (m.linkedAccountNumber === accountNumber || m.meterNumber === consumer.meterNumber) {
-      return {
+    const mAcc = String(m.linkedAccountNumber || '').replace(/^#/, '').trim().toUpperCase();
+    const mNum = String(m.meterNumber || '').trim().toUpperCase();
+    if ((normTarget && mAcc === normTarget) || (consumer.meterNumber && mNum === String(consumer.meterNumber).trim().toUpperCase())) {
+      const nextM = {
         ...m,
         status: 'active' as const,
+        statusUpdatedAt: now,
         remarks: `Reconnected on ${new Date().toLocaleDateString('en-US')}`
       };
+      updatedMetersList.push(nextM);
+      return nextM;
     }
     return m;
   });
   mockDb.saveMeters(meters);
+  if (updatedMetersList.length > 0) {
+    apiClient.reconcileMeters(updatedMetersList).catch(() => {});
+    updatedMetersList.forEach(um => {
+      apiClient.syncMeterStatus(um.meterNumber, {
+        status: 'active',
+        remarks: um.remarks,
+        updatedBy: adminName,
+        linkedAccountNumber: updated.accountNumber,
+      }).catch(() => {});
+    });
+  }
 
   mockDb.addAuditLog(
     'admin-operations',
@@ -870,7 +923,10 @@ export function assumeAccount(
   adminName: string
 ): { success: boolean; message: string; updatedConsumer?: Consumer } {
   const consumers = mockDb.getConsumers();
-  const index = consumers.findIndex(c => c.accountNumber === targetAccountNumber);
+  const normTarget = String(targetAccountNumber || '').replace(/^#/, '').trim().toUpperCase();
+  const index = consumers.findIndex(
+    c => String(c.accountNumber || '').replace(/^#/, '').trim().toUpperCase() === normTarget
+  );
   if (index === -1) {
     return { success: false, message: `Account #${targetAccountNumber} not found.` };
   }
@@ -890,6 +946,7 @@ export function assumeAccount(
     consumerType: newOwnerData.consumerType || original.consumerType,
     status: 'active',
     statusUpdatedAt: now,
+    profileUpdatedAt: now,
     isDisconnected: false,
     disconnectedAt: undefined,
     isAvailableForAssumption: false,
@@ -902,6 +959,7 @@ export function assumeAccount(
     gracePeriodOverdueDays: 0,
     unpaidCyclesCount: 0,
     extensionGrantedUntil: undefined,
+    extensionStatus: undefined,
     assumptionNotes: `Account assumed by ${newOwnerData.name.trim()} from ${oldOwnerName} approved by ${adminName} on ${new Date().toLocaleDateString('en-US')}. Previous bills remain accounted in historical records.`
   };
 
@@ -911,33 +969,50 @@ export function assumeAccount(
   pushIssuedConsumerToFirestore(updated, undefined, undefined, false).catch(() => {});
 
   // If account number changed, update linked readings' accountNumber mapping
+  const origNorm = String(original.accountNumber || '').replace(/^#/, '').trim().toUpperCase();
   if (targetAcc !== original.accountNumber) {
+    const movedReadings: MeterReading[] = [];
     const readings = mockDb.getReadings().map(r => {
-      if (r.accountNumber === original.accountNumber) {
-        return {
+      const rAcc = String(r.accountNumber || '').replace(/^#/, '').trim().toUpperCase();
+      if (rAcc === origNorm) {
+        const nextR = {
           ...r,
           accountNumber: targetAcc,
           notes: (r.notes ? `${r.notes} • ` : '') + `Transferred from Acc #${original.accountNumber} (Prev: ${oldOwnerName})`
         };
+        movedReadings.push(nextR);
+        return nextR;
       }
       return r;
     });
     mockDb.saveReadings(readings);
+    if (movedReadings.length > 0) {
+      apiClient.reconcileBillings({ readings: movedReadings, accountNumber: targetAcc }, { skipLogging: true }).catch(() => {});
+    }
   }
 
   // Update meter linked account
+  const updatedMetersList: any[] = [];
   const meters = mockDb.getMeters().map(m => {
-    if (m.linkedAccountNumber === original.accountNumber || m.meterNumber === original.meterNumber) {
-      return {
+    const mAcc = String(m.linkedAccountNumber || '').replace(/^#/, '').trim().toUpperCase();
+    const mNum = String(m.meterNumber || '').trim().toUpperCase();
+    if ((origNorm && mAcc === origNorm) || (original.meterNumber && mNum === String(original.meterNumber).trim().toUpperCase())) {
+      const nextM = {
         ...m,
         linkedAccountNumber: targetAcc,
         status: 'active' as const,
+        statusUpdatedAt: now,
         remarks: `Assumed by ${newOwnerData.name.trim()} on ${new Date().toLocaleDateString('en-US')}`
       };
+      updatedMetersList.push(nextM);
+      return nextM;
     }
     return m;
   });
   mockDb.saveMeters(meters);
+  if (updatedMetersList.length > 0) {
+    apiClient.reconcileMeters(updatedMetersList).catch(() => {});
+  }
 
   mockDb.addAuditLog(
     'admin-operations',
