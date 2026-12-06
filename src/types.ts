@@ -54,6 +54,7 @@ export interface Consumer {
   disconnectionCutoffDate?: string;
   isDisconnected?: boolean;
   disconnectedAt?: string;
+  disconnectionReason?: string;
   extensionGrantedUntil?: string;
   extensionDays?: number;
   extensionReason?: string;

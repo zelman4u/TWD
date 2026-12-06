@@ -21,6 +21,7 @@ import {
   computeHistoricalArrearsForReading,
   deriveBillingPeriodFromSchedule,
   isOfficialBillIssued,
+  normalizeConsumerStatus,
 } from './utils/tariffCalculator';
 import { 
   initializeFirestoreSeed, 
@@ -1485,7 +1486,7 @@ function getStored<T>(key: string, initial: T): T {
       cons = cons.map(c => {
         if (isRealIssuedAccountNumber(c.accountNumber)) {
           const norm = normalizeConsumerRecord(c);
-          if (norm.status !== c.status || norm.accountNumber !== c.accountNumber || norm.meterNumber !== c.meterNumber) {
+          if (norm.status !== c.status || Boolean(norm.isDisconnected) !== Boolean(c.isDisconnected) || norm.accountNumber !== c.accountNumber || norm.meterNumber !== c.meterNumber) {
             changed = true;
           }
           return norm;
@@ -1545,10 +1546,21 @@ function getStored<T>(key: string, initial: T): T {
           const oUid = (o.linkedUserId || '').trim();
           const oPhone = normPhone(o.contactNumber);
           const oName = (o.name || '').trim().toLowerCase();
+          if (cEmail && oEmail && cEmail !== oEmail) return false;
+          if (cUid && oUid && cUid !== oUid) return false;
           if (cEmail && oEmail && cEmail === oEmail) return true;
           if (cUid && oUid && cUid === oUid) return true;
           if (cPhone && oPhone && cPhone.length === 11 && cPhone === oPhone) return true;
-          if (cName && oName && cName === oName && (!cEmail || !oEmail || cEmail === oEmail)) return true;
+          if (
+            cName &&
+            oName &&
+            cName === oName &&
+            !cEmail &&
+            !oEmail &&
+            (!c.barangay || !o.barangay || c.barangay.toLowerCase() === o.barangay.toLowerCase())
+          ) {
+            return true;
+          }
           return false;
         });
         if (activeTwin) {
@@ -1581,21 +1593,6 @@ function getStored<T>(key: string, initial: T): T {
               );
               if (!hasIssuedBills) return c;
               const exactBal = computeAccountOutstandingBalance(allReads, c.accountNumber, c.consumerType);
-              const isNotice = c.status === 'Disconnection Notice' || (c.status as string) === 'disconnection_notice';
-              if (isNotice && exactBal <= 0.5) {
-                changed = true;
-                return {
-                  ...c,
-                  outstandingBalance: exactBal,
-                  status: 'active' as const,
-                  statusUpdatedAt: new Date().toISOString(),
-                  disconnectionNoticeDate: undefined,
-                  disconnectionCutoffDate: undefined,
-                  blockReason: undefined,
-                  gracePeriodOverdueDays: 0,
-                  unpaidCyclesCount: 0,
-                };
-              }
               if (Math.abs((c.outstandingBalance || 0) - exactBal) > 0.009) {
                 changed = true;
                 return { ...c, outstandingBalance: exactBal };
@@ -1661,17 +1658,25 @@ function getStored<T>(key: string, initial: T): T {
         }
       });
 
-      // Synchronize reading account numbers if consumer was assigned official IDs
+      // Synchronize reading account numbers ONLY when reading lacks an issued account number (never reassign an issued bill by name collision!)
       try {
         const storedConsumers = safeStorageGetItem(KEYS.CONSUMERS);
         if (storedConsumers) {
           const consumersList = JSON.parse(storedConsumers) as Consumer[];
           reads = reads.map(r => {
-            const matchedConsumer = consumersList.find(c => 
-              (c.accountNumber && c.accountNumber === r.accountNumber) ||
-              (c.name && c.name.trim().toLowerCase() === r.consumerName.trim().toLowerCase())
-            );
-            if (matchedConsumer && matchedConsumer.accountNumber && matchedConsumer.accountNumber !== r.accountNumber && !matchedConsumer.accountNumber.toUpperCase().startsWith('PENDING')) {
+            const rAccClean = (r.accountNumber || '').replace(/^#/, '').trim().toUpperCase();
+            const rHasRealAcc = isRealIssuedAccountNumber(rAccClean);
+            const matchedConsumer = rHasRealAcc
+              ? consumersList.find(c => (c.accountNumber || '').replace(/^#/, '').trim().toUpperCase() === rAccClean)
+              : consumersList.find(c => {
+                  if (!isRealIssuedAccountNumber(c.accountNumber)) return false;
+                  const rMeterClean = (r.meterNumber || '').trim().toUpperCase();
+                  if (rMeterClean && !rMeterClean.startsWith('PENDING') && c.meterNumber && c.meterNumber.trim().toUpperCase() === rMeterClean) {
+                    return true;
+                  }
+                  return Boolean(c.name && r.consumerName && c.name.trim().toLowerCase() === r.consumerName.trim().toLowerCase());
+                });
+            if (matchedConsumer && matchedConsumer.accountNumber && matchedConsumer.accountNumber !== r.accountNumber && isRealIssuedAccountNumber(matchedConsumer.accountNumber)) {
               return {
                 ...r,
                 accountNumber: matchedConsumer.accountNumber,
@@ -1983,11 +1988,23 @@ export const mockDb = {
     const deduplicated = normalizedList.filter((c, _idx, arr) => {
       const isPending = !isRealIssuedAccountNumber(c.accountNumber) || isPendingConsumerStatus(c.status);
       if (isPending) {
-        const hasActiveTwin = arr.some(o => o !== c && isRealIssuedAccountNumber(o.accountNumber) && (
-          (c.linkedUserId && o.linkedUserId && o.linkedUserId === c.linkedUserId) ||
-          (c.email && o.email && o.email.toLowerCase() === c.email.toLowerCase()) ||
-          (c.name && o.name && o.name.toLowerCase() === c.name.toLowerCase() && (!c.email || !o.email || c.email.toLowerCase() === o.email.toLowerCase()) && (!c.barangay || !o.barangay || c.barangay.toLowerCase() === o.barangay.toLowerCase()))
-        ));
+        const hasActiveTwin = arr.some(o => {
+          if (o === c || !isRealIssuedAccountNumber(o.accountNumber)) return false;
+          const cEmail = (c.email || '').trim().toLowerCase();
+          const oEmail = (o.email || '').trim().toLowerCase();
+          if (cEmail && oEmail && cEmail !== oEmail) return false;
+          if (c.linkedUserId && o.linkedUserId && c.linkedUserId !== o.linkedUserId) return false;
+          if (c.linkedUserId && o.linkedUserId && o.linkedUserId === c.linkedUserId) return true;
+          if (cEmail && oEmail && oEmail === cEmail) return true;
+          return Boolean(
+            c.name &&
+              o.name &&
+              o.name.toLowerCase() === c.name.toLowerCase() &&
+              !cEmail &&
+              !oEmail &&
+              (!c.barangay || !o.barangay || c.barangay.toLowerCase() === o.barangay.toLowerCase())
+          );
+        });
         if (hasActiveTwin) return false;
       }
       return true;
@@ -2032,8 +2049,9 @@ export const mockDb = {
     if (changed.length > 0) syncBatchToFirestore(COLLECTIONS.READERS, changed, 'id');
   },
   deleteReader: (readerId: string, employeeId?: string, email?: string, username?: string, name?: string): void => {
-    // 1. Mark identifiers in blacklist
-    addTerminatedAccountKeys([readerId, employeeId, email, username, name]);
+    // 1. Mark unique identifiers in blacklist (never add raw name so future users with same name aren't blocked)
+    addTerminatedAccountKeys([readerId, employeeId, email, username]);
+    const hasUniqueKey = Boolean(readerId || employeeId || email || username);
 
     // 2. Remove from local READERS
     const currentReaders = getStored<MeterReader[]>(KEYS.READERS, INITIAL_READERS);
@@ -2043,7 +2061,7 @@ export const mockDb = {
       (!employeeId || r.employeeId !== employeeId) && 
       (!email || !r.email || r.email.toLowerCase() !== email.toLowerCase()) &&
       (!username || !r.username || r.username.toLowerCase() !== username.toLowerCase()) &&
-      (!name || r.name.toLowerCase() !== name.toLowerCase())
+      (hasUniqueKey || !name || r.name.toLowerCase() !== name.toLowerCase())
     );
     setStored(KEYS.READERS, updatedReaders);
 
@@ -2055,14 +2073,14 @@ export const mockDb = {
       (!employeeId || u.employeeId !== employeeId) && 
       (!email || !u.email || u.email.toLowerCase() !== email.toLowerCase()) &&
       (!username || !u.username || u.username.toLowerCase() !== username.toLowerCase()) &&
-      (!name || u.name.toLowerCase() !== name.toLowerCase())
+      (hasUniqueKey || !name || u.name.toLowerCase() !== name.toLowerCase())
     );
     setStored(KEYS.USERS, updatedUsers);
 
     // 4. Clear any route assignments for this reader
     const currentRoutes = getStored<RouteAssignment[]>(KEYS.ROUTES, INITIAL_ROUTES);
     const updatedRoutes = currentRoutes.map(rt => {
-      if (rt.assignedReaderId === readerId || (employeeId && rt.assignedReaderId === employeeId) || (name && rt.assignedReaderName === name)) {
+      if (rt.assignedReaderId === readerId || (employeeId && rt.assignedReaderId === employeeId) || (!hasUniqueKey && name && rt.assignedReaderName === name)) {
         return {
           ...rt,
           assignedReaderId: '',
@@ -2091,47 +2109,57 @@ export const mockDb = {
       employeeId,
       email,
       username,
-      name
+      name: hasUniqueKey ? undefined : name
     });
   },
 
   deleteUser: (userId: string, email?: string, username?: string, name?: string): void => {
-    addTerminatedAccountKeys([userId, email, username, name]);
+    addTerminatedAccountKeys([userId, email, username]);
+    const hasUniqueKey = Boolean(userId || email || username);
     const allUsers = getStored<User[]>(KEYS.USERS, INITIAL_USERS);
     const updatedUsers = allUsers.filter(u => 
       !isAccountTerminated(u) &&
-      u.id !== userId &&
+      (!userId || u.id !== userId) &&
       (!email || !u.email || u.email.toLowerCase() !== email.toLowerCase()) &&
       (!username || !u.username || u.username.toLowerCase() !== username.toLowerCase()) &&
-      (!name || u.name.toLowerCase() !== name.toLowerCase())
+      (hasUniqueKey || !name || u.name.toLowerCase() !== name.toLowerCase())
     );
     setStored(KEYS.USERS, updatedUsers);
-    eraseAccountFromFirestore({ id: userId, email, username, name });
+    eraseAccountFromFirestore({ id: userId, email, username, name: hasUniqueKey ? undefined : name });
   },
 
   deleteConsumer: (accountNumber?: string, email?: string, linkedUserId?: string, name?: string): void => {
-    // 1. Add keys to blacklist
-    addTerminatedAccountKeys([accountNumber, email, linkedUserId, name]);
+    // 1. Add unique keys only to blacklist (never raw display name!)
+    addTerminatedAccountKeys([accountNumber, email, linkedUserId]);
+    const cleanAccUpper = (accountNumber || '').replace(/^#/, '').trim().toUpperCase();
+    const cleanEmailLower = (email || '').trim().toLowerCase();
+    const cleanUid = (linkedUserId || '').trim();
+    const hasUniqueKey = Boolean(cleanAccUpper || cleanEmailLower || cleanUid);
 
     // 2. Erase from CONSUMERS
     const allConsumers = getStored<Consumer[]>(KEYS.CONSUMERS, INITIAL_CONSUMERS);
-    const updatedConsumers = allConsumers.filter(c => 
-      !isAccountTerminated(c) &&
-      (!accountNumber || c.accountNumber !== accountNumber) &&
-      (!email || !c.email || c.email.toLowerCase() !== email.toLowerCase()) &&
-      (!linkedUserId || c.linkedUserId !== linkedUserId) &&
-      (!name || c.name.toLowerCase() !== name.toLowerCase())
-    );
+    const updatedConsumers = allConsumers.filter(c => {
+      if (isAccountTerminated(c)) return false;
+      const cAcc = (c.accountNumber || '').replace(/^#/, '').trim().toUpperCase();
+      const cEmail = (c.email || '').trim().toLowerCase();
+      if (cleanAccUpper && cAcc === cleanAccUpper) return false;
+      if (cleanEmailLower && cEmail === cleanEmailLower) return false;
+      if (cleanUid && c.linkedUserId === cleanUid) return false;
+      if (!hasUniqueKey && name && c.name.toLowerCase() === name.toLowerCase()) return false;
+      return true;
+    });
     setStored(KEYS.CONSUMERS, updatedConsumers);
 
-    // 3. Delete linked user account if exists
-    mockDb.deleteUser(linkedUserId || '', email, undefined, name);
+    // 3. Delete linked user account if exists (never pass raw name when unique keys exist)
+    if (cleanUid || cleanEmailLower) {
+      mockDb.deleteUser(cleanUid, cleanEmailLower || undefined, undefined, undefined);
+    }
 
     // 4. Unassign any water meters linked to this consumer
-    if (accountNumber) {
+    if (cleanAccUpper) {
       const allMeters = getStored<WaterMeter[]>(KEYS.METERS, INITIAL_METERS);
       const updatedMeters = allMeters.map(m => {
-        if (m.linkedAccountNumber === accountNumber) {
+        if ((m.linkedAccountNumber || '').replace(/^#/, '').trim().toUpperCase() === cleanAccUpper) {
           return { ...m, linkedAccountNumber: '' };
         }
         return m;
@@ -2139,12 +2167,53 @@ export const mockDb = {
       setStored(KEYS.METERS, updatedMeters);
     }
 
-    // 5. Erase from Firestore
-    const docId = accountNumber || linkedUserId || (email ? `email_${email.toLowerCase().replace(/[^a-zA-Z0-9_-]/g, '_')}` : '');
-    if (docId) {
-      deleteDocFromFirestore(COLLECTIONS.CONSUMERS, docId);
+    // 5. Purge linked installation requests, reports, and personal notifications so no orphans remain
+    const allInstallations = getStored<WaterMeterInstallationRequest[]>(KEYS.INSTALLATIONS, []);
+    const remainingInstallations = allInstallations.filter((inst) => {
+      const iAcc = (inst.assignedAccountNumber || (inst as any).issuedAccountNumber || '').replace(/^#/, '').trim().toUpperCase();
+      const iEmail = (inst.consumerEmail || '').trim().toLowerCase();
+      if (cleanAccUpper && iAcc === cleanAccUpper) return false;
+      if (cleanEmailLower && iEmail === cleanEmailLower) return false;
+      if (cleanUid && inst.linkedUserId === cleanUid) return false;
+      return true;
+    });
+    if (remainingInstallations.length !== allInstallations.length) {
+      setStored(KEYS.INSTALLATIONS, remainingInstallations);
     }
-    eraseAccountFromFirestore({ id: linkedUserId || accountNumber, email, name });
+
+    const allReports = getStored<ConsumerReport[]>(KEYS.REPORTS, INITIAL_REPORTS);
+    const remainingReports = allReports.filter((rep) => {
+      const rAcc = (rep.accountNumber || '').replace(/^#/, '').trim().toUpperCase();
+      const rEmail = (rep.consumerEmail || '').trim().toLowerCase();
+      if (cleanAccUpper && rAcc === cleanAccUpper) return false;
+      if (cleanEmailLower && rEmail === cleanEmailLower) return false;
+      return true;
+    });
+    if (remainingReports.length !== allReports.length) {
+      setStored(KEYS.REPORTS, remainingReports);
+    }
+
+    const allNotifications = getStored<ConsumerNotification[]>(KEYS.NOTIFICATIONS, []);
+    const remainingNotifications = allNotifications.filter((n) => {
+      const nAcc = (n.accountNumber || '').replace(/^#/, '').trim().toUpperCase();
+      if (nAcc === 'ALL' || nAcc === 'BROADCAST' || nAcc === 'DISTRICT') return true;
+      const nEmail = (n.consumerEmail || '').trim().toLowerCase();
+      if (cleanAccUpper && nAcc === cleanAccUpper) return false;
+      if (cleanEmailLower && nEmail === cleanEmailLower) return false;
+      if (cleanUid && n.userId === cleanUid) return false;
+      return true;
+    });
+    if (remainingNotifications.length !== allNotifications.length) {
+      setStored(KEYS.NOTIFICATIONS, remainingNotifications);
+    }
+
+    // 6. Erase from Firestore
+    const docIdsToDelete = new Set<string>();
+    if (cleanAccUpper) docIdsToDelete.add(cleanAccUpper);
+    if (cleanUid) docIdsToDelete.add(cleanUid);
+    if (cleanEmailLower) docIdsToDelete.add(`email_${cleanEmailLower.replace(/[^a-zA-Z0-9_-]/g, '_')}`);
+    docIdsToDelete.forEach((id) => deleteDocFromFirestore(COLLECTIONS.CONSUMERS, id));
+    eraseAccountFromFirestore({ id: cleanUid || cleanAccUpper, accountNumber: cleanAccUpper || undefined, email: cleanEmailLower || undefined });
   },
 
   deleteMeter: (meterNumber: string): void => {
@@ -4381,8 +4450,10 @@ export const mockDb = {
       consumers.forEach(c => {
         if (!isRealAcc(c.accountNumber)) return;
 
-        if (isPendingConsumerStatus(c.status)) {
-          c.status = 'active';
+        const normStatus = normalizeConsumerStatus(c.status, c.isDisconnected);
+        if (c.status !== normStatus || Boolean(c.isDisconnected) !== (normStatus === 'disconnected')) {
+          c.status = normStatus;
+          c.isDisconnected = normStatus === 'disconnected';
           consumersChanged = true;
         }
 
@@ -4534,11 +4605,15 @@ export const mockDb = {
         const iEmail = (item.email || '').trim().toLowerCase();
         const iUid = (item.linkedUserId || '').trim();
         const iName = (item.name || '').trim().toLowerCase();
-        const hasIssued = arr.some(o => o !== item && isRealAcc(o.accountNumber) && (
-          (iEmail && o.email && o.email.trim().toLowerCase() === iEmail) ||
-          (iUid && o.linkedUserId === iUid) ||
-          (iName && o.name && o.name.trim().toLowerCase() === iName && (!iEmail || !o.email || o.email.trim().toLowerCase() === iEmail))
-        ));
+        const hasIssued = arr.some(o => {
+          if (o === item || !isRealAcc(o.accountNumber)) return false;
+          const oEmail = (o.email || '').trim().toLowerCase();
+          if (iEmail && oEmail && iEmail !== oEmail) return false;
+          if (iUid && o.linkedUserId && iUid !== o.linkedUserId) return false;
+          if (iEmail && oEmail && oEmail === iEmail) return true;
+          if (iUid && o.linkedUserId === iUid) return true;
+          return Boolean(iName && o.name && o.name.trim().toLowerCase() === iName && !iEmail && !oEmail && (!item.barangay || !o.barangay || item.barangay.toLowerCase() === o.barangay.toLowerCase()));
+        });
         return !hasIssued;
       });
       if (cleanedConsumers.length !== consumers.length) {

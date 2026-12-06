@@ -90,24 +90,33 @@ export function sanitizeWaterTariffConfig(config: WaterTariffConfig): WaterTarif
     return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : fallback;
   };
 
-  const resT1 = healTierRate(srcRes.tier1_rate, DEFAULT_TARIFF_CONFIG.residential.tier1_rate);
-  const resT2 = healTierRate(srcRes.tier2_rate, resT1);
-  const resT3 = healTierRate(srcRes.tier3_rate, resT2);
-  const resT4 = healTierRate(srcRes.tier4_rate, resT3);
+  let resT1 = healTierRate(srcRes.tier1_rate, DEFAULT_TARIFF_CONFIG.residential.tier1_rate);
+  let resT2 = healTierRate(srcRes.tier2_rate, resT1);
+  let resT3 = healTierRate(srcRes.tier3_rate, resT2);
+  let resT4 = healTierRate(srcRes.tier4_rate, resT3);
   let resBase = healTierRate(srcRes.ratePerM3 ?? srcRes.baseMinCharge, DEFAULT_TARIFF_CONFIG.residential.ratePerM3!);
-  // Auto-heal legacy 10m³ bulk minimum charge (e.g. ₱240) accidentally stored into a per-m³ field when upper tiers remain standard per-m³ rates
-  if (resT1 > 0 && resT1 < 60 && resBase >= 100 && resBase > resT1 * 4) {
-    resBase = resT1;
+  // Auto-heal legacy 10m³ bulk minimum charge (e.g. ₱240) accidentally stored into per-m³ Residential fields (including when written across all tiers)
+  if (resT1 >= 100) resT1 = DEFAULT_TARIFF_CONFIG.residential.tier1_rate;
+  if (resT2 >= 100) resT2 = resT1;
+  if (resT3 >= 100) resT3 = resT2;
+  if (resT4 >= 100) resT4 = resT3;
+  if (resBase >= 100) {
+    resBase = resT1 > 0 && resT1 < 100 ? resT1 : DEFAULT_TARIFF_CONFIG.residential.ratePerM3!;
   }
 
-  const commT1 = healTierRate(srcComm.tier1_rate, DEFAULT_TARIFF_CONFIG.commercial.tier1_rate);
-  const commT2 = healTierRate(srcComm.tier2_rate, commT1);
-  const commT3 = healTierRate(srcComm.tier3_rate, commT2);
-  const commT4 = healTierRate(srcComm.tier4_rate, commT3);
-  const commT5 = healTierRate(srcComm.tier5_rate, commT4);
+  let commT1 = healTierRate(srcComm.tier1_rate, DEFAULT_TARIFF_CONFIG.commercial.tier1_rate);
+  let commT2 = healTierRate(srcComm.tier2_rate, commT1);
+  let commT3 = healTierRate(srcComm.tier3_rate, commT2);
+  let commT4 = healTierRate(srcComm.tier4_rate, commT3);
+  let commT5 = healTierRate(srcComm.tier5_rate, commT4);
   let commBase = healTierRate(srcComm.ratePerM3 ?? srcComm.baseMinCharge, DEFAULT_TARIFF_CONFIG.commercial.ratePerM3!);
-  if (commT1 > 0 && commT1 < 120 && commBase >= 200 && commBase > commT1 * 4) {
-    commBase = commT1;
+  if (commT1 >= 200) commT1 = DEFAULT_TARIFF_CONFIG.commercial.tier1_rate;
+  if (commT2 >= 200) commT2 = commT1;
+  if (commT3 >= 200) commT3 = commT2;
+  if (commT4 >= 200) commT4 = commT3;
+  if (commT5 >= 200) commT5 = commT4;
+  if (commBase >= 200) {
+    commBase = commT1 > 0 && commT1 < 200 ? commT1 : DEFAULT_TARIFF_CONFIG.commercial.ratePerM3!;
   }
 
   return {
@@ -355,6 +364,16 @@ export function getReadingEffectiveBillAmount(
 ): number {
   if (!reading) return 0;
 
+  // Official TWD Rule: 0 m³ consumption ALWAYS yields ₱0.00 basic water charge regardless of cached fields
+  const odoUsage = computeOdometerConsumption(
+    (reading as any).previousReading,
+    (reading as any).currentReading ?? (reading as any).presentReading,
+    reading.consumption
+  ).consumption;
+  if (odoUsage <= 0) {
+    return 0;
+  }
+
   const rawClass = reading.classification || fallbackClassification;
   const cls: 'Residential' | 'Commercial' =
     rawClass === 'Commercial' || rawClass === 'COMM' ? 'Commercial' : 'Residential';
@@ -500,12 +519,14 @@ export function getReadingTotalAssessment(
 
   const basicCharge = getReadingEffectiveBillAmount(reading, cls);
   const franchiseTax =
-    !isLegacyUnpaid &&
-    typeof reading.franchiseTax === 'number' &&
-    !Number.isNaN(reading.franchiseTax) &&
-    reading.franchiseTax >= 0
-      ? Math.round(reading.franchiseTax * 100) / 100
-      : calculateFranchiseTax(basicCharge, effectiveTariffForCharges);
+    basicCharge <= 0
+      ? 0
+      : !isLegacyUnpaid &&
+          typeof reading.franchiseTax === 'number' &&
+          !Number.isNaN(reading.franchiseTax) &&
+          reading.franchiseTax >= 0
+        ? Math.round(reading.franchiseTax * 100) / 100
+        : calculateFranchiseTax(basicCharge, effectiveTariffForCharges);
   const arrears =
     typeof reading.arrears === 'number' && !Number.isNaN(reading.arrears)
       ? Math.max(0, Math.round(reading.arrears * 100) / 100)
@@ -513,7 +534,13 @@ export function getReadingTotalAssessment(
   const canonicalTotalBeforeDue = Math.round((basicCharge + franchiseTax + arrears) * 100) / 100;
 
   let totalBeforeDue = canonicalTotalBeforeDue;
-  if (!isLegacyUnpaid && typeof reading.totalAmount === 'number' && !Number.isNaN(reading.totalAmount) && reading.totalAmount > 0) {
+  if (
+    basicCharge > 0 &&
+    !isLegacyUnpaid &&
+    typeof reading.totalAmount === 'number' &&
+    !Number.isNaN(reading.totalAmount) &&
+    reading.totalAmount > 0
+  ) {
     const roundedStoredTotal = Math.round(reading.totalAmount * 100) / 100;
     // Heal records where totalAmount was accidentally stored as bare basicCharge without 2% franchiseTax
     const droppedFranchiseTax =
@@ -526,16 +553,20 @@ export function getReadingTotalAssessment(
   }
 
   const penaltyAmount =
-    !isLegacyUnpaid && typeof reading.penaltyAmount === 'number' && !Number.isNaN(reading.penaltyAmount)
-      ? Math.round(reading.penaltyAmount * 100) / 100
-      : calculateLatePenalty(basicCharge, effectiveTariffForCharges);
+    basicCharge <= 0
+      ? 0
+      : !isLegacyUnpaid && typeof reading.penaltyAmount === 'number' && !Number.isNaN(reading.penaltyAmount)
+        ? Math.round(reading.penaltyAmount * 100) / 100
+        : calculateLatePenalty(basicCharge, effectiveTariffForCharges);
   const amountAfterDueDate =
-    !isLegacyUnpaid &&
-    typeof reading.amountAfterDueDate === 'number' &&
-    !Number.isNaN(reading.amountAfterDueDate) &&
-    reading.amountAfterDueDate >= totalBeforeDue
-      ? Math.round(reading.amountAfterDueDate * 100) / 100
-      : Math.round((totalBeforeDue + penaltyAmount) * 100) / 100;
+    basicCharge <= 0
+      ? totalBeforeDue
+      : !isLegacyUnpaid &&
+          typeof reading.amountAfterDueDate === 'number' &&
+          !Number.isNaN(reading.amountAfterDueDate) &&
+          reading.amountAfterDueDate >= totalBeforeDue
+        ? Math.round(reading.amountAfterDueDate * 100) / 100
+        : Math.round((totalBeforeDue + penaltyAmount) * 100) / 100;
 
   return {
     classification: cls,
@@ -670,6 +701,8 @@ export function normalizeReadingToOfficialBaseline<
         reading.billAmount === assessment.basicCharge &&
         reading.franchiseTax === assessment.franchiseTax &&
         reading.totalAmount === assessment.totalBeforeDue &&
+        reading.penaltyAmount === assessment.penaltyAmount &&
+        reading.amountAfterDueDate === assessment.amountAfterDueDate &&
         reading.remainingBalance === nextRem &&
         reading.paymentStatus === nextPayStatus &&
         reading.isDisconnectionNoticeIssued === nextDiscFlag &&
@@ -749,8 +782,9 @@ export function normalizeReadingToOfficialBaseline<
     };
   }
 
-  // Preserve locked billAmount on paid, partial, issued, or v2+ readings; otherwise compute from active/default baseline
+  // Preserve locked billAmount on paid, partial, issued, or v2+ readings ONLY when consumption > 0 (0 m³ = ₱0.00)
   const hasLockedBill =
+    m3 > 0 &&
     (isIssuedOrPaid || (reading.appliedTariffVersion !== undefined && reading.appliedTariffVersion > 1)) &&
     typeof reading.billAmount === 'number' &&
     !Number.isNaN(reading.billAmount) &&
@@ -759,16 +793,22 @@ export function normalizeReadingToOfficialBaseline<
   const activeCfg = getActiveTariffConfig();
   const effectiveCfg =
     reading.appliedTariffVersion && reading.appliedTariffVersion > 1 ? activeCfg : DEFAULT_TARIFF_CONFIG;
-  const basic = hasLockedBill
-    ? Math.round(reading.billAmount! * 100) / 100
-    : calculateWaterTariff(m3, cls, effectiveCfg);
+  const basic =
+    m3 <= 0
+      ? 0
+      : hasLockedBill
+        ? Math.round(reading.billAmount! * 100) / 100
+        : calculateWaterTariff(m3, cls, effectiveCfg);
   const fTax =
-    hasLockedBill && typeof reading.franchiseTax === 'number' && !Number.isNaN(reading.franchiseTax)
-      ? Math.round(reading.franchiseTax * 100) / 100
-      : calculateFranchiseTax(basic, effectiveCfg);
+    basic <= 0
+      ? 0
+      : hasLockedBill && typeof reading.franchiseTax === 'number' && !Number.isNaN(reading.franchiseTax)
+        ? Math.round(reading.franchiseTax * 100) / 100
+        : calculateFranchiseTax(basic, effectiveCfg);
   const arr = Math.max(0, Math.round((Number(reading.arrears) || 0) * 100) / 100);
   const canonicalTotal = Math.round((basic + fTax + arr) * 100) / 100;
   const total =
+    basic > 0 &&
     reading.paymentStatus === 'paid' &&
     typeof reading.totalAmount === 'number' &&
     !Number.isNaN(reading.totalAmount) &&
@@ -777,9 +817,11 @@ export function normalizeReadingToOfficialBaseline<
       ? Math.round(reading.totalAmount * 100) / 100
       : canonicalTotal;
   const pen =
-    hasLockedBill && typeof reading.penaltyAmount === 'number' && !Number.isNaN(reading.penaltyAmount)
-      ? Math.round(reading.penaltyAmount * 100) / 100
-      : calculateLatePenalty(basic, effectiveCfg);
+    basic <= 0
+      ? 0
+      : hasLockedBill && typeof reading.penaltyAmount === 'number' && !Number.isNaN(reading.penaltyAmount)
+        ? Math.round(reading.penaltyAmount * 100) / 100
+        : calculateLatePenalty(basic, effectiveCfg);
   const afterDue = Math.round((total + pen) * 100) / 100;
   const rawPaid = Math.max(0, Math.round((Number(reading.paidAmount) || 0) * 100) / 100);
   const isZeroBalance = total <= 0.01;
@@ -1155,6 +1197,76 @@ export function repairMismatchedBillingPeriod(
 }
 
 /**
+ * Normalizes any legacy/mixed-case consumer status string and `isDisconnected` flag
+ * into a canonical Consumer['status'] value.
+ */
+export function normalizeConsumerStatus(
+  status?: string | null,
+  isDisconnected?: boolean
+):
+  | 'active'
+  | 'inactive'
+  | 'archived'
+  | 'blocked'
+  | 'pending_approval'
+  | 'pending_installation'
+  | 'installation_not_scheduled'
+  | 'Disconnection Notice'
+  | 'disconnected' {
+  const raw = String(status || '').trim().toLowerCase();
+  if (raw === 'disconnected' || (isDisconnected === true && raw !== 'active' && raw !== 'blocked' && raw !== 'archived')) {
+    return 'disconnected';
+  }
+  if (raw === 'disconnection notice' || raw === 'disconnection_notice') {
+    return 'Disconnection Notice';
+  }
+  if (raw === 'blocked') return 'blocked';
+  if (raw === 'archived') return 'archived';
+  if (raw === 'inactive') return 'inactive';
+  if (raw === 'pending_approval') return 'pending_approval';
+  if (raw === 'pending_installation') return 'pending_installation';
+  if (raw === 'installation_not_scheduled') return 'installation_not_scheduled';
+  return 'active';
+}
+
+/**
+ * Derives a stable "YYYY-MM" billing month key for a reading so multiple readings
+ * issued within the same billing month count as 1 monthly cycle instead of inflating Disconnection counts.
+ */
+export function getNormalizedBillingPeriodKey(reading: any): string {
+  if (!reading) return '';
+  const repaired = repairMismatchedBillingPeriod(
+    reading.billingPeriod,
+    reading.readingDate,
+    reading.dueDate
+  );
+  const candidate = String(repaired || reading.billingPeriod || '').trim();
+  if (candidate) {
+    const ymMatch = /^(\d{4})-(\d{1,2})$/.exec(candidate);
+    if (ymMatch) {
+      return `${ymMatch[1]}-${ymMatch[2].padStart(2, '0')}`;
+    }
+    const monthYearParsed = Date.parse(`${candidate} 1`);
+    if (!Number.isNaN(monthYearParsed)) {
+      const d = new Date(monthYearParsed);
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    }
+  }
+  const parsedDue = parseCalendarDate(reading.dueDate);
+  if (parsedDue) {
+    return `${parsedDue.getFullYear()}-${String(parsedDue.getMonth() + 1).padStart(2, '0')}`;
+  }
+  const parsedRead = parseCalendarDate(reading.readingDate || reading.billingIssuedAt);
+  if (parsedRead) {
+    const cycleDue = new Date(parsedRead.getTime());
+    cycleDue.setDate(cycleDue.getDate() + 15);
+    return `${cycleDue.getFullYear()}-${String(cycleDue.getMonth() + 1).padStart(2, '0')}`;
+  }
+  return String(reading.id || 'unknown');
+}
+
+
+/**
  * Parses a reading's authoritative due-date cutoff (end of calendar due date in local time).
  */
 export function parseBillDueDateCutoffMs(reading: any): { dueDateObj: Date; dueCutoffMs: number } | null {
@@ -1256,7 +1368,7 @@ export function getCanonicalBillSettlement(
       ? Math.max(1, Math.floor((referenceNowMs - dueInfo.dueCutoffMs) / (1000 * 60 * 60 * 24)) + 1)
       : 0;
   const qualifiesAsUnpaidCycle = Boolean(issued && isUnpaid && hasOutstandingBalance);
-  const qualifiesAsOverdueCycle = Boolean(isOverdue && isUnpaid && hasOutstandingBalance);
+  const qualifiesAsOverdueCycle = Boolean(isOverdue && hasOutstandingBalance);
 
   return {
     grossTotal,
@@ -1381,7 +1493,7 @@ export function evaluateCanonicalAccountDelinquency<
   let maxDaysOverdue = 0;
   let oldestDueDate: string | null = null;
   let oldestDueTime = Infinity;
-  let overdueCycles = 0;
+  const overdueCycleKeys = new Set<string>();
   let hasPartialGoodwill = false;
 
   for (const bill of issuedBills) {
@@ -1414,7 +1526,7 @@ export function evaluateCanonicalAccountDelinquency<
     if (st.isOverdue) {
       overdueBills.push(bill);
       if (st.qualifiesAsOverdueCycle) {
-        overdueCycles += 1;
+        overdueCycleKeys.add(getNormalizedBillingPeriodKey(bill));
       }
       if (st.daysOverdue > maxDaysOverdue) {
         maxDaysOverdue = st.daysOverdue;
@@ -1426,6 +1538,8 @@ export function evaluateCanonicalAccountDelinquency<
     }
   }
 
+  const overdueCycles = overdueCycleKeys.size;
+
   const outstandingBalance = computeAccountOutstandingBalance(
     issuedBills,
     normAcc || undefined,
@@ -1434,14 +1548,13 @@ export function evaluateCanonicalAccountDelinquency<
 
   const hasGenuineOutstanding = outstandingBalance > 0.01 && unpaidBills.length > 0;
   const hasOverdueWarning = hasGenuineOutstanding && overdueBills.length > 0;
+  // Strict Disconnection Policy: Partial payments do NOT halt or clear Disconnection eligibility — full payment is required.
   const isGracePeriodNoticeEligible =
     outstandingBalance > 0.5 &&
-    !hasPartialGoodwill &&
     overdueBills.length > 0 &&
     (overdueCycles >= 2 || maxDaysOverdue >= 60);
   const isCriticalDisconnectionEligible =
     outstandingBalance > 0.5 &&
-    !hasPartialGoodwill &&
     overdueBills.length > 0 &&
     (overdueCycles >= 3 || maxDaysOverdue >= 90);
 
@@ -1463,6 +1576,36 @@ export function evaluateCanonicalAccountDelinquency<
     isGracePeriodNoticeEligible,
     isCriticalDisconnectionEligible,
   };
+}
+
+/**
+ * Strict TWD Policy: Accounts with an active Disconnection Notice, physical disconnection,
+ * or grace-period disconnection eligibility CANNOT settle via partial payment — full settlement is required.
+ */
+export function isAccountDisconnectionPartialLocked(
+  consumer?: { status?: string | null } | null,
+  delinquencySummary?: Pick<
+    CanonicalAccountDelinquencySummary,
+    'outstandingBalance' | 'isGracePeriodNoticeEligible' | 'isCriticalDisconnectionEligible'
+  > | null
+): boolean {
+  const st = String(consumer?.status || '').trim().toLowerCase();
+  if (
+    st === 'disconnection notice' ||
+    st === 'disconnection_notice' ||
+    st === 'disconnected' ||
+    st === 'blocked'
+  ) {
+    return true;
+  }
+  if (
+    delinquencySummary &&
+    delinquencySummary.outstandingBalance > 0.5 &&
+    (delinquencySummary.isGracePeriodNoticeEligible || delinquencySummary.isCriticalDisconnectionEligible)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -1604,9 +1747,15 @@ export function computeAccountBillIncrementalMap(
     })
     .sort((a, b) => {
       const diff =
-        new Date(a.readingDate || a.billingIssuedAt || 0).getTime() -
-        new Date(b.readingDate || b.billingIssuedAt || 0).getTime();
+        new Date(a.readingDate || a.billingIssuedAt || a.createdAt || 0).getTime() -
+        new Date(b.readingDate || b.billingIssuedAt || b.createdAt || 0).getTime();
       if (diff !== 0) return diff;
+      const issuedDiff =
+        new Date(a.billingIssuedAt || a.submittedAt || a.createdAt || 0).getTime() -
+        new Date(b.billingIssuedAt || b.submittedAt || b.createdAt || 0).getTime();
+      if (issuedDiff !== 0) return issuedDiff;
+      const arrDiff = (Number(a.arrears) || 0) - (Number(b.arrears) || 0);
+      if (arrDiff !== 0) return arrDiff;
       return String(a.id || '').localeCompare(String(b.id || ''));
     });
 
@@ -1615,6 +1764,7 @@ export function computeAccountBillIncrementalMap(
   const items = chronological.map((bill, idx) => {
     const st = getCanonicalBillSettlement(bill, bill.classification || fallbackClassification);
     const cycleBase = Math.round((st.basicCharge + st.franchiseTax) * 100) / 100;
+    const rawRecordedPaid = Math.max(0, Math.round((Number(bill.paidAmount) || 0) * 100) / 100);
     return {
       id: String(bill.id || idx),
       st,
@@ -1622,7 +1772,7 @@ export function computeAccountBillIncrementalMap(
       rawArrears: st.arrears,
       ownGross: 0,
       remaining: 0,
-      paidRaw: st.isCleared ? Math.max(st.paidAmount, st.grossTotal) : st.paidAmount,
+      rawRecordedPaid,
     };
   });
 
@@ -1635,29 +1785,32 @@ export function computeAccountBillIncrementalMap(
     cumulativeOwnGross = Math.round((cumulativeOwnGross + it.ownGross) * 100) / 100;
   }
 
-  // First credit each bill's own payments against its own incremental obligation; track overflow payments
-  let overflowPool = 0;
+  // Credit each bill's recorded payments against its own incremental obligation.
+  // Excess paid amount above a bill's own cycle charge can ONLY absorb prior unpaid bills (0 <= j < i),
+  // and cleared bills without an explicit paidAmount never fabricate phantom overflow against other unpaid bills.
   for (let i = 0; i < items.length; i++) {
     const it = items[i];
-    if (it.st.isCleared && it.paidRaw >= it.ownGross) {
+    let overflow = 0;
+    if (it.st.isCleared) {
       it.remaining = 0;
-      overflowPool = Math.round((overflowPool + Math.max(0, it.paidRaw - it.ownGross)) * 100) / 100;
-    } else if (it.paidRaw >= it.ownGross) {
+      if (it.rawRecordedPaid > it.ownGross + 0.009) {
+        overflow = Math.round((it.rawRecordedPaid - it.ownGross) * 100) / 100;
+      }
+    } else if (it.rawRecordedPaid >= it.ownGross) {
       it.remaining = 0;
-      overflowPool = Math.round((overflowPool + (it.paidRaw - it.ownGross)) * 100) / 100;
+      overflow = Math.round((it.rawRecordedPaid - it.ownGross) * 100) / 100;
     } else {
-      it.remaining = Math.max(0, Math.round((it.ownGross - it.paidRaw) * 100) / 100);
+      it.remaining = Math.max(0, Math.round((it.ownGross - it.rawRecordedPaid) * 100) / 100);
     }
-  }
 
-  // Apply overflow payments (e.g. a single payment on a newer bill that included carried arrears) oldest-first
-  if (overflowPool > 0.009) {
-    for (let i = 0; i < items.length && overflowPool > 0.009; i++) {
-      const it = items[i];
-      if (it.remaining <= 0) continue;
-      const absorb = Math.min(it.remaining, overflowPool);
-      it.remaining = Math.max(0, Math.round((it.remaining - absorb) * 100) / 100);
-      overflowPool = Math.max(0, Math.round((overflowPool - absorb) * 100) / 100);
+    if (overflow > 0.009) {
+      for (let j = 0; j < i && overflow > 0.009; j++) {
+        const prior = items[j];
+        if (prior.remaining <= 0) continue;
+        const absorb = Math.min(prior.remaining, overflow);
+        prior.remaining = Math.max(0, Math.round((prior.remaining - absorb) * 100) / 100);
+        overflow = Math.max(0, Math.round((overflow - absorb) * 100) / 100);
+      }
     }
   }
 
@@ -2140,17 +2293,19 @@ export function mergeReadingRecordCanonical<T extends Record<string, any>>(prev:
       ? billedSource.billAmount
       : fallbackBilled.billAmount;
   const basicCharge =
-    typeof mergedBillAmountRaw === 'number' && !Number.isNaN(mergedBillAmountRaw) && mergedBillAmountRaw > 0
-      ? Math.round(mergedBillAmountRaw * 100) / 100
-      : billedSource.billAmount === 0 && Number(billedSource.arrears ?? fallbackBilled.arrears ?? 0) > 0
-        ? 0
+    odoMerged.consumption <= 0
+      ? 0
+      : typeof mergedBillAmountRaw === 'number' && !Number.isNaN(mergedBillAmountRaw) && mergedBillAmountRaw > 0
+        ? Math.round(mergedBillAmountRaw * 100) / 100
         : calculateWaterTariff(odoMerged.consumption, cls);
 
   const rawFTax = billedSource.franchiseTax ?? fallbackBilled.franchiseTax;
   const franchiseTax =
-    typeof rawFTax === 'number' && !Number.isNaN(rawFTax) && rawFTax >= 0
-      ? Math.round(rawFTax * 100) / 100
-      : calculateFranchiseTax(basicCharge);
+    basicCharge <= 0
+      ? 0
+      : typeof rawFTax === 'number' && !Number.isNaN(rawFTax) && rawFTax >= 0
+        ? Math.round(rawFTax * 100) / 100
+        : calculateFranchiseTax(basicCharge);
 
   const rawArrears = billedSource.arrears ?? fallbackBilled.arrears ?? 0;
   const arrears = Math.max(0, Math.round((Number(rawArrears) || 0) * 100) / 100);
@@ -2158,14 +2313,18 @@ export function mergeReadingRecordCanonical<T extends Record<string, any>>(prev:
 
   const candidateTotal = Number(billedSource.totalAmount ?? fallbackBilled.totalAmount ?? 0);
   const mergedTotalAmount =
-    candidateTotal > 0 && !(franchiseTax > 0 && Math.abs(candidateTotal - basicCharge) < 0.015)
+    basicCharge > 0 &&
+    candidateTotal > 0 &&
+    !(franchiseTax > 0 && Math.abs(candidateTotal - basicCharge) < 0.015)
       ? Math.round(candidateTotal * 100) / 100
       : canonicalGross;
 
   const penaltyAmount =
-    typeof (billedSource.penaltyAmount ?? fallbackBilled.penaltyAmount) === 'number'
-      ? Math.round(Number(billedSource.penaltyAmount ?? fallbackBilled.penaltyAmount) * 100) / 100
-      : calculateLatePenalty(basicCharge);
+    basicCharge <= 0
+      ? 0
+      : typeof (billedSource.penaltyAmount ?? fallbackBilled.penaltyAmount) === 'number'
+        ? Math.round(Number(billedSource.penaltyAmount ?? fallbackBilled.penaltyAmount) * 100) / 100
+        : calculateLatePenalty(basicCharge);
   const amountAfterDueDate = Math.round((mergedTotalAmount + penaltyAmount) * 100) / 100;
 
   const isZeroMerged = mergedTotalAmount <= 0.01;

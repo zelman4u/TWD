@@ -73,6 +73,7 @@ import {
   evaluateCanonicalAccountDelinquency,
   isOfficialBillIssued,
   isConsumerExtensionActive,
+  normalizeConsumerStatus,
 } from '../utils/tariffCalculator';
 
 export enum OperationType {
@@ -195,18 +196,13 @@ export function normalizeConsumerRecord(c: Consumer): Consumer {
       c.meterNumber && !String(c.meterNumber).toUpperCase().startsWith('PENDING')
         ? String(c.meterNumber).trim()
         : `MT-${accNum}`;
-    const rawStatus = String(c.status || '');
-    const normalizedStatus: Consumer['status'] =
-      !rawStatus || isPendingConsumerStatus(rawStatus)
-        ? 'active'
-        : rawStatus === 'disconnection_notice'
-          ? 'Disconnection Notice'
-          : c.status;
+    const normalizedStatus = normalizeConsumerStatus(c.status, c.isDisconnected);
     return {
       ...c,
       accountNumber: accNum,
       meterNumber: meterNum,
       status: normalizedStatus,
+      isDisconnected: normalizedStatus === 'disconnected',
       accountValidationStatus: c.accountValidationStatus || 'validated',
       isRegistered: c.isRegistered ?? true,
     };
@@ -774,14 +770,10 @@ function mergeConsumerPair(existing: Consumer, incoming: Consumer): Consumer {
     const otherRaw = otherOwner.status;
     const ownerNorm = !ownerRaw || isPendingConsumerStatus(ownerRaw)
       ? 'active'
-      : (ownerRaw as string) === 'disconnection_notice'
-        ? 'Disconnection Notice'
-        : ownerRaw;
+      : normalizeConsumerStatus(ownerRaw, statusOwner.isDisconnected);
     const otherNorm = !otherRaw || isPendingConsumerStatus(otherRaw)
       ? 'active'
-      : (otherRaw as string) === 'disconnection_notice'
-        ? 'Disconnection Notice'
-        : otherRaw;
+      : normalizeConsumerStatus(otherRaw, otherOwner.isDisconnected);
 
     const maxRecordedBal = Math.max(
       Number(existing.outstandingBalance ?? 0),
@@ -859,6 +851,7 @@ function mergeConsumerPair(existing: Consumer, incoming: Consumer): Consumer {
     businessType: profileOwner.businessType ?? profileFallback.businessType,
     ...(maxProfTs > 0 ? { profileUpdatedAt: new Date(maxProfTs).toISOString() } : {}),
     status: resolvedStatus,
+    isDisconnected: resolvedStatus === 'disconnected',
     ...(maxStatusTs > 0 ? { statusUpdatedAt: new Date(maxStatusTs).toISOString() } : {}),
     disconnectionNoticeDate: clearNoticeFields ? undefined : statusOwner.disconnectionNoticeDate ?? otherOwner.disconnectionNoticeDate,
     disconnectionCutoffDate: clearNoticeFields ? undefined : statusOwner.disconnectionCutoffDate ?? otherOwner.disconnectionCutoffDate,
@@ -1059,10 +1052,12 @@ export function startRealtimeFirestoreListeners(roleHint?: string) {
                 const ccUid = (cc.linkedUserId || '').trim();
                 const ccPhone = normalizePhone11(cc.contactNumber);
                 const ccName = (cc.name || '').trim().toLowerCase();
+                if (lcEmail && ccEmail && lcEmail !== ccEmail) return false;
+                if (lcUid && ccUid && lcUid !== ccUid) return false;
                 if (lcEmail && ccEmail && lcEmail === ccEmail) return true;
                 if (lcUid && ccUid && lcUid === ccUid) return true;
                 if (lcPhone && ccPhone && lcPhone === ccPhone) return true;
-                if (lcName && ccName && lcName === ccName && (!lcEmail || !ccEmail || lcEmail === ccEmail)) return true;
+                if (lcName && ccName && lcName === ccName && !lcEmail && !ccEmail && (!lc.barangay || !cc.barangay || lc.barangay.toLowerCase() === cc.barangay.toLowerCase())) return true;
                 return false;
               });
               if (cloudHasIssued) return false;
@@ -1074,11 +1069,13 @@ export function startRealtimeFirestoreListeners(roleHint?: string) {
                 const ccUid = (cc.linkedUserId || '').trim();
                 const ccPhone = normalizePhone11(cc.contactNumber);
                 const ccName = (cc.name || '').trim().toLowerCase();
-                return (
+                if (lcEmail && ccEmail && lcEmail !== ccEmail) return false;
+                if (lcUid && ccUid && lcUid !== ccUid) return false;
+                return Boolean(
                   (lcEmail && ccEmail && lcEmail === ccEmail) ||
                   (lcUid && ccUid && lcUid === ccUid) ||
                   (lcPhone && ccPhone && lcPhone === ccPhone) ||
-                  (lcName && ccName && lcName === ccName)
+                  (lcName && ccName && lcName === ccName && !lcEmail && !ccEmail)
                 );
               });
               if (stillPendingInCloud) return true;
@@ -1132,15 +1129,19 @@ export function startRealtimeFirestoreListeners(roleHint?: string) {
               const mPhone = normalizePhone11(m.contactNumber);
               const mName = (m.name || '').trim().toLowerCase();
 
+              if (cAcc && mAcc && cAcc !== mAcc) return false;
+              if (cEmail && mEmail && cEmail !== mEmail) return false;
+              if (cUid && mUid && cUid !== mUid) return false;
               if (cAcc && mAcc && cAcc === mAcc) return true;
               if (cEmail && mEmail && cEmail === mEmail) return true;
               if (cUid && mUid && cUid === mUid) return true;
-              if (cPhone && mPhone && cPhone === mPhone && (!cEmail || !mEmail || cEmail === mEmail)) return true;
+              if (cPhone && mPhone && cPhone === mPhone) return true;
               if (
                 cName &&
                 mName &&
                 cName === mName &&
-                (!cEmail || !mEmail || cEmail === mEmail) &&
+                !cEmail &&
+                !mEmail &&
                 (!cUid || !mUid || cUid === mUid || !cAcc || !mAcc)
               ) {
                 if (!c.barangay || !m.barangay || c.barangay.toLowerCase() === m.barangay.toLowerCase()) {
@@ -1170,10 +1171,12 @@ export function startRealtimeFirestoreListeners(roleHint?: string) {
               const oUid = (o.linkedUserId || '').trim();
               const oPhone = normalizePhone11(o.contactNumber);
               const oName = (o.name || '').trim().toLowerCase();
+              if (iEmail && oEmail && iEmail !== oEmail) return false;
+              if (iUid && oUid && iUid !== oUid) return false;
               if (iEmail && oEmail && iEmail === oEmail) return true;
               if (iUid && oUid && iUid === oUid) return true;
               if (iPhone && oPhone && iPhone === oPhone) return true;
-              if (iName && oName && iName === oName && (!iEmail || !oEmail || iEmail === oEmail)) return true;
+              if (iName && oName && iName === oName && !iEmail && !oEmail && (!item.barangay || !o.barangay || item.barangay.toLowerCase() === o.barangay.toLowerCase())) return true;
               return false;
             });
             return !hasIssuedTwin;
@@ -1204,12 +1207,15 @@ export function startRealtimeFirestoreListeners(roleHint?: string) {
                   if (accountIssuedBills.length > 0) {
                     const delinq = evaluateCanonicalAccountDelinquency(accountIssuedBills, c, c.consumerType);
                     const exactBal = delinq.outstandingBalance;
-                    const isNotice = c.status === 'Disconnection Notice' || (c.status as string) === 'disconnection_notice';
-                    if (isNotice && hasCompleteLedger && (exactBal <= 0.5 || delinq.hasPartialGoodwill || (!delinq.isGracePeriodNoticeEligible && delinq.overdueBills.length === 0))) {
+                    const normStatus = normalizeConsumerStatus(c.status, c.isDisconnected);
+                    const isNotice = normStatus === 'Disconnection Notice';
+                    const isDisc = normStatus === 'disconnected';
+                    if (isNotice && hasCompleteLedger && (exactBal <= 0.5 || (!delinq.isGracePeriodNoticeEligible && delinq.overdueBills.length === 0))) {
                       finalMergedConsumers[i] = {
                         ...c,
                         outstandingBalance: exactBal,
                         status: 'active',
+                        isDisconnected: false,
                         statusUpdatedAt: new Date().toISOString(),
                         disconnectionNoticeDate: undefined,
                         disconnectionCutoffDate: undefined,
@@ -1217,22 +1223,25 @@ export function startRealtimeFirestoreListeners(roleHint?: string) {
                         gracePeriodOverdueDays: 0,
                         unpaidCyclesCount: 0,
                       };
-                    } else if (!isNotice && c.status !== 'disconnected' && !isExtActive && exactBal > 0.5 && delinq.isGracePeriodNoticeEligible) {
+                    } else if (!isNotice && !isDisc && !isExtActive && exactBal > 0.5 && delinq.isGracePeriodNoticeEligible) {
                       finalMergedConsumers[i] = {
                         ...c,
                         outstandingBalance: exactBal,
                         status: 'Disconnection Notice',
+                        isDisconnected: false,
                         statusUpdatedAt: c.statusUpdatedAt || new Date().toISOString(),
-                        unpaidCyclesCount: delinq.overdueBills.length,
+                        unpaidCyclesCount: delinq.overdueCycles,
                       };
                     } else {
                       finalMergedConsumers[i] = {
                         ...c,
+                        status: normStatus,
+                        isDisconnected: isDisc,
                         outstandingBalance: exactBal,
                       };
                     }
                   } else if (
-                    (c.status === 'Disconnection Notice' || (c.status as string) === 'disconnection_notice') &&
+                    normalizeConsumerStatus(c.status, c.isDisconnected) === 'Disconnection Notice' &&
                     Number(c.outstandingBalance || 0) <= 0.5 &&
                     expectedUnpaidCycles === 0 &&
                     !c.disconnectionNoticeDate
@@ -1240,6 +1249,7 @@ export function startRealtimeFirestoreListeners(roleHint?: string) {
                     finalMergedConsumers[i] = {
                       ...c,
                       status: 'active',
+                      isDisconnected: false,
                       statusUpdatedAt: new Date().toISOString(),
                       disconnectionNoticeDate: undefined,
                       disconnectionCutoffDate: undefined,
@@ -1595,14 +1605,17 @@ export function startRealtimeFirestoreListeners(roleHint?: string) {
                   const hasCompleteLedger = expectedUnpaidCycles < 2 || accountIssuedBills.length >= expectedUnpaidCycles;
                   const delinq = evaluateCanonicalAccountDelinquency(accountIssuedBills, c, c.consumerType);
                   const exactBal = delinq.outstandingBalance;
-                  const isNotice = c.status === 'Disconnection Notice' || (c.status as string) === 'disconnection_notice';
+                  const normStatus = normalizeConsumerStatus(c.status, c.isDisconnected);
+                  const isNotice = normStatus === 'Disconnection Notice';
+                  const isDisc = normStatus === 'disconnected';
                   const isExtActive = isConsumerExtensionActive(c);
-                  if (isNotice && hasCompleteLedger && (exactBal <= 0.5 || delinq.hasPartialGoodwill || (!delinq.isGracePeriodNoticeEligible && delinq.overdueBills.length === 0))) {
+                  if (isNotice && hasCompleteLedger && (exactBal <= 0.5 || (!delinq.isGracePeriodNoticeEligible && delinq.overdueBills.length === 0))) {
                     consUpdated = true;
                     return {
                       ...c,
                       outstandingBalance: exactBal,
                       status: 'active' as const,
+                      isDisconnected: false,
                       statusUpdatedAt: new Date().toISOString(),
                       disconnectionNoticeDate: undefined,
                       disconnectionCutoffDate: undefined,
@@ -1611,19 +1624,20 @@ export function startRealtimeFirestoreListeners(roleHint?: string) {
                       unpaidCyclesCount: 0,
                     };
                   }
-                  if (!isNotice && c.status !== 'disconnected' && !isExtActive && exactBal > 0.5 && delinq.isGracePeriodNoticeEligible) {
+                  if (!isNotice && !isDisc && !isExtActive && exactBal > 0.5 && delinq.isGracePeriodNoticeEligible) {
                     consUpdated = true;
                     return {
                       ...c,
                       outstandingBalance: exactBal,
                       status: 'Disconnection Notice' as const,
+                      isDisconnected: false,
                       statusUpdatedAt: c.statusUpdatedAt || new Date().toISOString(),
-                      unpaidCyclesCount: delinq.overdueBills.length,
+                      unpaidCyclesCount: delinq.overdueCycles,
                     };
                   }
-                  if (Math.abs((c.outstandingBalance || 0) - exactBal) > 0.009) {
+                  if (Math.abs((c.outstandingBalance || 0) - exactBal) > 0.009 || c.status !== normStatus) {
                     consUpdated = true;
-                    return { ...c, outstandingBalance: exactBal };
+                    return { ...c, status: normStatus, isDisconnected: isDisc, outstandingBalance: exactBal };
                   }
                   return c;
                 });
@@ -2401,7 +2415,8 @@ export async function resolveConsumerAccountInFirestore(params: {
 
   const flightKey = `${cleanEmail}|${cleanUid}|${cleanAcc}`;
   const cached = resolveAccountCache.get(flightKey);
-  if (cached && Date.now() - cached.ts < 15_000) {
+  const cacheTtlMs = cached?.data?.isIssued ? 120_000 : 45_000;
+  if (cached && Date.now() - cached.ts < cacheTtlMs) {
     return cached.data;
   }
   const existing = resolveAccountInFlight.get(flightKey);
@@ -2430,11 +2445,11 @@ export async function resolveConsumerAccountInFirestore(params: {
       const rAcc = await queryCollectionViaFirestoreRest(COLLECTIONS.CONSUMERS, 'accountNumber', effAcc, 5);
       rAcc.forEach((d) => cands.push(d as Consumer));
     }
-    if (effEmail && !isFirestoreReadQuotaExceeded()) {
+    if (!cands.some(isIssuedActiveConsumer) && effEmail && !isFirestoreReadQuotaExceeded()) {
       const rEmail = await queryCollectionViaFirestoreRest(COLLECTIONS.CONSUMERS, 'email', effEmail, 5);
       rEmail.forEach((d) => cands.push(d as Consumer));
     }
-    if (effUid && !isFirestoreReadQuotaExceeded()) {
+    if (!cands.some(isIssuedActiveConsumer) && effUid && !isFirestoreReadQuotaExceeded()) {
       const rUid = await queryCollectionViaFirestoreRest(COLLECTIONS.CONSUMERS, 'linkedUserId', effUid, 5);
       rUid.forEach((d) => cands.push(d as Consumer));
     }
@@ -2517,7 +2532,7 @@ export async function resolveConsumerAccountInFirestore(params: {
       snapAcc.forEach((d) => candidates.push(d.data() as Consumer));
     }
 
-    if (effectiveEmail) {
+    if (!candidates.some(isIssuedActiveConsumer) && effectiveEmail) {
       const emailDoc = await getDoc(doc(db, COLLECTIONS.CONSUMERS, sanitizeEmailDocId(effectiveEmail)));
       if (emailDoc.exists()) candidates.push(emailDoc.data() as Consumer);
       const qEmail = query(collection(db, COLLECTIONS.CONSUMERS), where('email', '==', effectiveEmail), limit(5));
@@ -2530,7 +2545,7 @@ export async function resolveConsumerAccountInFirestore(params: {
       }
     }
 
-    if (effectiveUid) {
+    if (!candidates.some(isIssuedActiveConsumer) && effectiveUid) {
       const uidDoc = await getDoc(doc(db, COLLECTIONS.CONSUMERS, sanitizeDocId(effectiveUid)));
       if (uidDoc.exists()) candidates.push(uidDoc.data() as Consumer);
       const qUid = query(collection(db, COLLECTIONS.CONSUMERS), where('linkedUserId', '==', effectiveUid), limit(5));
@@ -2547,13 +2562,15 @@ export async function resolveConsumerAccountInFirestore(params: {
         const cEmail = (c.email || '').trim().toLowerCase();
         const cPhone = normalizePhone11(c.contactNumber);
         const cName = (c.name || '').trim().toLowerCase();
+        if (effectiveEmail && cEmail && effectiveEmail !== cEmail) return;
+        if (effectiveUid && c.linkedUserId && effectiveUid !== c.linkedUserId) return;
         if (effectiveEmail && cEmail && cEmail === effectiveEmail) {
           candidates.push(c);
         } else if (effectiveUid && c.linkedUserId && c.linkedUserId === effectiveUid) {
           candidates.push(c);
         } else if (cleanPhone && cPhone && cleanPhone === cPhone) {
           candidates.push(c);
-        } else if (cleanName && cName === cleanName && (!effectiveEmail || !cEmail || effectiveEmail === cEmail)) {
+        } else if (cleanName && cName === cleanName && !effectiveEmail && !cEmail) {
           candidates.push(c);
         }
       });
@@ -2801,21 +2818,26 @@ export function subscribeToConsumerIdentityInFirestore(
     }
   };
 
+  let lastTriggerMs = 0;
   const triggerResolve = () => {
-    if (isFirestoreReadQuotaExceeded()) return;
+    if (isFirestoreReadQuotaExceeded() || tornDown) return;
     if (resolveTimer) clearTimeout(resolveTimer);
     resolveTimer = setTimeout(() => {
-      if (isFirestoreReadQuotaExceeded()) return;
+      if (isFirestoreReadQuotaExceeded() || tornDown) return;
+      const now = Date.now();
+      if (now - lastTriggerMs < 30_000) return;
+      lastTriggerMs = now;
       resolveConsumerAccountInFirestore(params)
         .then((res) => {
           if (res) onResolved(res);
         })
         .catch(() => {});
-    }, 600);
+    }, 900);
   };
 
   try {
     if (cleanAcc) {
+      // Account already issued: listen ONLY to its accountNumber readings and its direct consumer doc (avoid 9 parallel runQuery blasts)
       unsubs.push(
         onSnapshot(
           query(collection(db, COLLECTIONS.READINGS), where('accountNumber', '==', cleanAcc), limit(100)),
@@ -2836,76 +2858,70 @@ export function subscribeToConsumerIdentityInFirestore(
           safeSnapError
         )
       );
-    }
+      unsubs.push(
+        onSnapshot(
+          doc(db, COLLECTIONS.CONSUMERS, sanitizeDocId(cleanAcc)),
+          (snap) => {
+            if (snap.exists()) {
+              const rawC = snap.data() as Consumer;
+              const normC = normalizeConsumerRecord(rawC);
+              onResolved({
+                isIssued: isIssuedActiveConsumer(normC),
+                user: null,
+                consumer: normC,
+                notifications: [],
+              });
+            }
+          },
+          safeSnapError
+        )
+      );
+    } else {
+      if (cleanUid && !cleanUid.startsWith('email_')) {
+        unsubs.push(
+          onSnapshot(
+            doc(db, COLLECTIONS.USERS, sanitizeDocId(cleanUid)),
+            (snap) => {
+              if (snap.exists()) triggerResolve();
+            },
+            safeSnapError
+          )
+        );
+        unsubs.push(
+          onSnapshot(
+            doc(db, COLLECTIONS.CONSUMERS, sanitizeDocId(cleanUid)),
+            (snap) => {
+              if (snap.exists()) triggerResolve();
+            },
+            safeSnapError
+          )
+        );
+      }
 
-    if (cleanUid && !cleanUid.startsWith('email_')) {
-      unsubs.push(
-        onSnapshot(
-          doc(db, COLLECTIONS.USERS, sanitizeDocId(cleanUid)),
-          (snap) => {
-            if (snap.exists()) triggerResolve();
-          },
-          safeSnapError
-        )
-      );
-      unsubs.push(
-        onSnapshot(
-          doc(db, COLLECTIONS.CONSUMERS, sanitizeDocId(cleanUid)),
-          (snap) => {
-            if (snap.exists()) triggerResolve();
-          },
-          safeSnapError
-        )
-      );
-      unsubs.push(
-        onSnapshot(
-          query(collection(db, COLLECTIONS.CONSUMERS), where('linkedUserId', '==', cleanUid), limit(5)),
-          (snap) => {
-            if (!snap.empty) triggerResolve();
-          },
-          safeSnapError
-        )
-      );
+      if (cleanEmail) {
+        const emailDocId = sanitizeEmailDocId(cleanEmail);
+        unsubs.push(
+          onSnapshot(
+            doc(db, COLLECTIONS.USERS, emailDocId),
+            (snap) => {
+              if (snap.exists()) triggerResolve();
+            },
+            safeSnapError
+          )
+        );
+        unsubs.push(
+          onSnapshot(
+            doc(db, COLLECTIONS.CONSUMERS, emailDocId),
+            (snap) => {
+              if (snap.exists()) triggerResolve();
+            },
+            safeSnapError
+          )
+        );
+      }
     }
 
     if (cleanEmail) {
-      const emailDocId = sanitizeEmailDocId(cleanEmail);
-      unsubs.push(
-        onSnapshot(
-          doc(db, COLLECTIONS.USERS, emailDocId),
-          (snap) => {
-            if (snap.exists()) triggerResolve();
-          },
-          safeSnapError
-        )
-      );
-      unsubs.push(
-        onSnapshot(
-          doc(db, COLLECTIONS.CONSUMERS, emailDocId),
-          (snap) => {
-            if (snap.exists()) triggerResolve();
-          },
-          safeSnapError
-        )
-      );
-      unsubs.push(
-        onSnapshot(
-          query(collection(db, COLLECTIONS.CONSUMERS), where('email', '==', cleanEmail), limit(5)),
-          (snap) => {
-            if (!snap.empty) triggerResolve();
-          },
-          safeSnapError
-        )
-      );
-      unsubs.push(
-        onSnapshot(
-          query(collection(db, COLLECTIONS.NOTIFICATIONS), where('consumerEmail', '==', cleanEmail), limit(15)),
-          (snap) => {
-            if (!snap.empty) triggerResolve();
-          },
-          safeSnapError
-        )
-      );
       unsubs.push(
         onSnapshot(
           query(collection(db, COLLECTIONS.INSTALLATIONS), where('consumerEmail', '==', cleanEmail), limit(10)),
@@ -3620,23 +3636,31 @@ export async function deleteDocFromFirestore(collectionName: string, docId: stri
  */
 export async function eraseAccountFromFirestore(identifiers: {
   id?: string;
+  accountNumber?: string;
   employeeId?: string;
   username?: string;
   email?: string;
   name?: string;
 }): Promise<void> {
-  const { id, employeeId, username, email, name } = identifiers;
+  const { id, accountNumber, employeeId, username, email, name } = identifiers;
+  const hasUniqueKey = Boolean(id || accountNumber || employeeId || username || email);
 
-  addTerminatedAccountKeys([id, employeeId, username, email, name]);
+  addTerminatedAccountKeys([id, accountNumber, employeeId, username, email]);
 
   if (isFirestoreQuotaExceeded()) return;
 
   const docIdsToPurgeFromUsers = new Set<string>();
   const docIdsToPurgeFromReaders = new Set<string>();
+  const docIdsToPurgeFromConsumers = new Set<string>();
 
   if (id) {
     docIdsToPurgeFromUsers.add(sanitizeDocId(id));
     docIdsToPurgeFromReaders.add(sanitizeDocId(id));
+    docIdsToPurgeFromConsumers.add(sanitizeDocId(id));
+  }
+  if (accountNumber) {
+    const cleanAcc = accountNumber.replace(/^#/, '').trim().toUpperCase();
+    docIdsToPurgeFromConsumers.add(sanitizeDocId(cleanAcc));
   }
   if (employeeId) {
     docIdsToPurgeFromUsers.add(sanitizeDocId(employeeId));
@@ -3651,6 +3675,8 @@ export async function eraseAccountFromFirestore(identifiers: {
     docIdsToPurgeFromUsers.add(sanitizeDocId(cleanEmail));
     docIdsToPurgeFromUsers.add(sanitizeEmailDocId(cleanEmail));
     docIdsToPurgeFromReaders.add(sanitizeDocId(cleanEmail));
+    docIdsToPurgeFromConsumers.add(sanitizeDocId(cleanEmail));
+    docIdsToPurgeFromConsumers.add(sanitizeEmailDocId(cleanEmail));
   }
 
   for (const docId of docIdsToPurgeFromUsers) {
@@ -3663,13 +3689,18 @@ export async function eraseAccountFromFirestore(identifiers: {
       await deleteDoc(doc(db, COLLECTIONS.READERS, docId));
     } catch {}
   }
+  for (const docId of docIdsToPurgeFromConsumers) {
+    try {
+      await deleteDoc(doc(db, COLLECTIONS.CONSUMERS, docId));
+    } catch {}
+  }
 
   const userQueries = [];
   if (id) userQueries.push(query(collection(db, COLLECTIONS.USERS), where('id', '==', id)));
   if (employeeId) userQueries.push(query(collection(db, COLLECTIONS.USERS), where('employeeId', '==', employeeId)));
   if (email) userQueries.push(query(collection(db, COLLECTIONS.USERS), where('email', '==', email.toLowerCase())));
   if (username) userQueries.push(query(collection(db, COLLECTIONS.USERS), where('username', '==', username)));
-  if (name) userQueries.push(query(collection(db, COLLECTIONS.USERS), where('name', '==', name)));
+  if (!hasUniqueKey && name) userQueries.push(query(collection(db, COLLECTIONS.USERS), where('name', '==', name)));
 
   for (const q of userQueries) {
     try {
@@ -3687,9 +3718,25 @@ export async function eraseAccountFromFirestore(identifiers: {
   if (employeeId) readerQueries.push(query(collection(db, COLLECTIONS.READERS), where('employeeId', '==', employeeId)));
   if (email) readerQueries.push(query(collection(db, COLLECTIONS.READERS), where('email', '==', email.toLowerCase())));
   if (username) readerQueries.push(query(collection(db, COLLECTIONS.READERS), where('username', '==', username)));
-  if (name) readerQueries.push(query(collection(db, COLLECTIONS.READERS), where('name', '==', name)));
+  if (!hasUniqueKey && name) readerQueries.push(query(collection(db, COLLECTIONS.READERS), where('name', '==', name)));
 
   for (const q of readerQueries) {
+    try {
+      const snap = await getDocs(q);
+      snap.forEach(async (d) => {
+        try {
+          await deleteDoc(d.ref);
+        } catch {}
+      });
+    } catch {}
+  }
+
+  const consumerQueries = [];
+  if (accountNumber) consumerQueries.push(query(collection(db, COLLECTIONS.CONSUMERS), where('accountNumber', '==', accountNumber.replace(/^#/, '').trim().toUpperCase())));
+  if (email) consumerQueries.push(query(collection(db, COLLECTIONS.CONSUMERS), where('email', '==', email.toLowerCase())));
+  if (id) consumerQueries.push(query(collection(db, COLLECTIONS.CONSUMERS), where('linkedUserId', '==', id)));
+
+  for (const q of consumerQueries) {
     try {
       const snap = await getDocs(q);
       snap.forEach(async (d) => {

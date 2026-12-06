@@ -414,6 +414,11 @@ export const BillDetails: React.FC<BillDetailsProps> = ({
                   </span>
                 )}
               </div>
+              {breakdown.consumption === 0 && breakdown.billAmount === 0 && breakdown.arrears > 0 && (
+                <p className="text-[11px] text-sky-300 font-medium">
+                  0 m³ current usage (₱0.00 water charge) — amount due reflects prior unpaid arrears carried forward.
+                </p>
+              )}
             </div>
 
             <div className="flex items-center space-x-2 self-stretch sm:self-auto">
@@ -672,6 +677,11 @@ export const BillDetails: React.FC<BillDetailsProps> = ({
                 ₱{breakdown.arrears.toFixed(2)}
               </span>
             </div>
+            {breakdown.consumption === 0 && breakdown.billAmount === 0 && breakdown.arrears > 0 && (
+              <p className="text-[10px] text-sky-300 print:text-blue-700 pt-1">
+                Note: 0 m³ consumption logged for this cycle (₱0.00 new water charge). Total due carries forward prior unpaid arrears of ₱{breakdown.arrears.toFixed(2)} without double-charging.
+              </p>
+            )}
           </div>
 
           {/* Totals Box */}

@@ -248,6 +248,36 @@ export const TariffRateManager: React.FC<TariffRateManagerProps> = ({
     JSON.stringify(formConfig.commercial) !== JSON.stringify(activeTariff.commercial);
 
   const handleApplyTariff = async () => {
+    const resFields = [
+      formConfig.residential.ratePerM3 ?? formConfig.residential.baseMinCharge ?? 0,
+      formConfig.residential.tier1_rate,
+      formConfig.residential.tier2_rate,
+      formConfig.residential.tier3_rate,
+      formConfig.residential.tier4_rate,
+    ];
+    const commFields = [
+      formConfig.commercial.ratePerM3 ?? formConfig.commercial.baseMinCharge ?? 0,
+      formConfig.commercial.tier1_rate,
+      formConfig.commercial.tier2_rate,
+      formConfig.commercial.tier3_rate,
+      formConfig.commercial.tier4_rate,
+      formConfig.commercial.tier5_rate,
+    ];
+    if (resFields.some((v) => !Number.isFinite(v) || v < 0 || v >= 100)) {
+      toast.error(
+        'Invalid Residential Rate',
+        'Enter per-cubic-meter rates below ₱100.00/m³ (e.g. ₱10.00/m³), not legacy 10 m³ bulk minimum charges.'
+      );
+      return;
+    }
+    if (commFields.some((v) => !Number.isFinite(v) || v < 0 || v >= 200)) {
+      toast.error(
+        'Invalid Commercial Rate',
+        'Enter per-cubic-meter rates below ₱200.00/m³ (e.g. ₱25.00/m³), not legacy 10 m³ bulk minimum charges.'
+      );
+      return;
+    }
+
     setIsApplying(true);
     try {
       const finalConfig: WaterTariffConfig = sanitizeWaterTariffConfig({

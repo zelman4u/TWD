@@ -11,6 +11,7 @@ import {
   evaluateCanonicalAccountDelinquency,
   parseLocalDateEndOfDayMs,
   isConsumerExtensionActive,
+  normalizeConsumerStatus,
 } from '../utils/tariffCalculator';
 import { Consumer, MeterReading, AuditLog } from '../types';
 
@@ -153,49 +154,65 @@ export function scanAndUpdateAccounts(options?: { forceAllConsumers?: boolean })
       }
     }
 
+    const normalizedPrevStatus = normalizeConsumerStatus(consumer.status, consumer.isDisconnected);
+
     // Skip accounts that are pending ID issuance or already blocked/archived manually
-    if (!consumer.accountNumber || consumer.accountNumber.toUpperCase().startsWith('PENDING') || consumer.status === 'pending_approval') {
+    if (
+      !consumer.accountNumber ||
+      consumer.accountNumber.toUpperCase().startsWith('PENDING') ||
+      normalizedPrevStatus === 'pending_approval' ||
+      normalizedPrevStatus === 'pending_installation' ||
+      normalizedPrevStatus === 'installation_not_scheduled'
+    ) {
       items.push({
         accountNumber: consumer.accountNumber || 'PENDING',
         name: consumer.name,
         barangay: consumer.barangay,
         previousStatus: consumer.status,
-        newStatus: consumer.status,
+        newStatus: normalizedPrevStatus,
         maxDaysOverdue: 0,
         unpaidCycles: 0,
         totalOverdueAmount: 0,
         actionTaken: 'skipped',
         reason: 'Pending ID issuance'
       });
+      if (normalizedPrevStatus !== consumer.status) {
+        hasConsumerChanges = true;
+        return { ...consumer, status: normalizedPrevStatus };
+      }
       return consumer;
     }
 
-    if (consumer.status === 'archived' || consumer.status === 'blocked') {
+    if (normalizedPrevStatus === 'archived' || normalizedPrevStatus === 'blocked') {
       items.push({
         accountNumber: consumer.accountNumber,
         name: consumer.name,
         barangay: consumer.barangay,
         previousStatus: consumer.status,
-        newStatus: consumer.status,
+        newStatus: normalizedPrevStatus,
         maxDaysOverdue: 0,
         unpaidCycles: 0,
         totalOverdueAmount: 0,
         actionTaken: 'skipped',
-        reason: `Account is manually ${consumer.status}`
+        reason: `Account is manually ${normalizedPrevStatus}`
       });
       return consumer;
     }
 
     const evalResult = evaluateAccountGracePeriod(consumer, readings);
-    const prevStatus = consumer.status;
+    const prevStatus = normalizedPrevStatus;
 
     // Check if account is already disconnected (check 6 months inactivity for Account Assumption)
-    if (consumer.status === 'disconnected') {
+    if (normalizedPrevStatus === 'disconnected') {
       const discDate = consumer.disconnectedAt ? new Date(consumer.disconnectedAt) : new Date(Date.now() - 181 * 86400000);
       const daysDisconnected = Math.max(0, Math.floor((Date.now() - discDate.getTime()) / (1000 * 60 * 60 * 24)));
       const isAvailableForAssumption = daysDisconnected >= 180 || Boolean(consumer.isAvailableForAssumption);
       
-      if (isAvailableForAssumption && !consumer.isAvailableForAssumption) {
+      if (
+        (isAvailableForAssumption && !consumer.isAvailableForAssumption) ||
+        consumer.status !== 'disconnected' ||
+        !consumer.isDisconnected
+      ) {
         hasConsumerChanges = true;
       }
 
@@ -216,6 +233,7 @@ export function scanAndUpdateAccounts(options?: { forceAllConsumers?: boolean })
 
       return {
         ...consumer,
+        status: 'disconnected' as const,
         isDisconnected: true,
         isAvailableForAssumption: Boolean(isAvailableForAssumption),
         assumptionEligibleDate: consumer.assumptionEligibleDate || (isAvailableForAssumption ? new Date().toISOString() : undefined),
@@ -293,7 +311,7 @@ export function scanAndUpdateAccounts(options?: { forceAllConsumers?: boolean })
         return consumer;
       }
 
-      const isCurrentlyNotice = prevStatus === 'Disconnection Notice' || (prevStatus as string) === 'disconnection_notice';
+      const isCurrentlyNotice = normalizedPrevStatus === 'Disconnection Notice';
       if (!isCurrentlyNotice) {
         // AUTOMATICALLY UPDATE STATUS TO 'Disconnection Notice' (2 months unpaid)
         hasConsumerChanges = true;
@@ -358,6 +376,7 @@ export function scanAndUpdateAccounts(options?: { forceAllConsumers?: boolean })
           status: 'Disconnection Notice' as const,
           statusUpdatedAt: nowIso,
           disconnectionNoticeDate: nowIso,
+          outstandingBalance: evalResult.totalOverdueAmount,
           gracePeriodOverdueDays: evalResult.maxDaysOverdue,
           unpaidCyclesCount: evalResult.unpaidCycles,
           blockReason: `Exceeded 2-month payment grace period (${evalResult.maxDaysOverdue} days overdue, ${evalResult.unpaidCycles} unpaid cycles). Disconnection Notice issued.`
@@ -382,13 +401,14 @@ export function scanAndUpdateAccounts(options?: { forceAllConsumers?: boolean })
         return {
           ...consumer,
           status: 'Disconnection Notice' as const,
+          outstandingBalance: evalResult.totalOverdueAmount,
           gracePeriodOverdueDays: evalResult.maxDaysOverdue,
           unpaidCyclesCount: evalResult.unpaidCycles
         };
       }
     } else {
       // Account is within grace period
-      if (prevStatus === 'Disconnection Notice' || (prevStatus as string) === 'disconnection_notice') {
+      if (normalizedPrevStatus === 'Disconnection Notice') {
         const normAcc = String(consumer.accountNumber || '').replace(/^#/, '').trim().toUpperCase();
         const accountIssuedBills = readings.filter(r => {
           if (!r || !isOfficialBillIssued(r)) return false;
@@ -454,6 +474,7 @@ export function scanAndUpdateAccounts(options?: { forceAllConsumers?: boolean })
           ...consumer,
           status: 'active' as const,
           statusUpdatedAt: nowIso,
+          outstandingBalance: evalResult.totalOverdueAmount,
           blockReason: undefined,
           disconnectionNoticeDate: undefined,
           disconnectionCutoffDate: undefined,
@@ -469,13 +490,18 @@ export function scanAndUpdateAccounts(options?: { forceAllConsumers?: boolean })
         name: consumer.name,
         barangay: consumer.barangay,
         previousStatus: prevStatus,
-        newStatus: prevStatus,
+        newStatus: normalizedPrevStatus,
         maxDaysOverdue: evalResult.maxDaysOverdue,
         unpaidCycles: evalResult.unpaidCycles,
         totalOverdueAmount: evalResult.totalOverdueAmount,
         actionTaken: 'retained_active',
         reason: 'Within standard payment terms'
       });
+
+      if (normalizedPrevStatus !== consumer.status) {
+        hasConsumerChanges = true;
+        return { ...consumer, status: normalizedPrevStatus };
+      }
 
       return consumer;
     }
@@ -504,7 +530,9 @@ export function scanAndUpdateAccounts(options?: { forceAllConsumers?: boolean })
     }
   }
 
-  const activeDisconnectionCount = updatedConsumers.filter(c => c.status === 'Disconnection Notice').length;
+  const activeDisconnectionCount = updatedConsumers.filter(
+    (c) => normalizeConsumerStatus(c.status, c.isDisconnected) === 'Disconnection Notice'
+  ).length;
 
   const summary: ScanSummary = {
     timestamp,

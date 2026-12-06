@@ -25,6 +25,7 @@ import {
   evaluateCanonicalAccountDelinquency,
   getCanonicalBillSettlement,
   getReadingEffectiveBillAmount,
+  isAccountDisconnectionPartialLocked,
 } from '../../utils/tariffCalculator';
 
 interface DynamicDueAlertProps {
@@ -32,6 +33,7 @@ interface DynamicDueAlertProps {
   readings: MeterReading[];
   overdueBills: MeterReading[];
   unpaidBills: MeterReading[];
+  suppressDisconnectionNoticeCard?: boolean;
   onPayNow: (reading: MeterReading, mode?: 'full' | 'partial') => void;
   onViewBillDetails: (reading: MeterReading) => void;
   onUploadReceipt: (reading: MeterReading | null) => void;
@@ -43,6 +45,7 @@ export const DynamicDueAlert: React.FC<DynamicDueAlertProps> = ({
   readings,
   overdueBills,
   unpaidBills,
+  suppressDisconnectionNoticeCard = false,
   onPayNow,
   onViewBillDetails,
   onUploadReceipt,
@@ -133,15 +136,17 @@ export const DynamicDueAlert: React.FC<DynamicDueAlertProps> = ({
 
   const totalOverdueWithPenalty = Math.round((overdueTotalNet + totalPenalties) * 100) / 100;
 
-  // Check if consumer has an active partial payment
+  const isDisconnectionLocked = isAccountDisconnectionPartialLocked(consumerRecord, canonical);
+
+  // Check if consumer has an active partial payment (only halts non-disconnection regular overdue bills)
   const hasPartialGoodwill =
-    effectiveOverdueBills.some((r) => getCanonicalBillSettlement(r, consumerRecord.consumerType).isPartial) ||
-    latestSt.isPartial;
+    !isDisconnectionLocked &&
+    (effectiveOverdueBills.some((r) => getCanonicalBillSettlement(r, consumerRecord.consumerType).isPartial) ||
+      latestSt.isPartial);
 
   // 3+ genuinely unpaid overdue cycles (or 90+ days overdue) with real balance > ₱0.01 triggers Final Disconnection Notice
   const isCriticalDisconnection =
     hasOverdue &&
-    !hasPartialGoodwill &&
     canonical.isCriticalDisconnectionEligible;
 
   const formattedDueDate = currentDueDateObj.toLocaleDateString('en-US', {
@@ -155,7 +160,7 @@ export const DynamicDueAlert: React.FC<DynamicDueAlertProps> = ({
 
   if (isCriticalDisconnection) {
     alertTier = 'critical_overdue';
-  } else if (hasPartialGoodwill && (overdueTotalNet > 0.01 || netLatestDue > 0.01)) {
+  } else if (!isDisconnectionLocked && hasPartialGoodwill && (overdueTotalNet > 0.01 || netLatestDue > 0.01)) {
     alertTier = 'partial_halt';
   } else if (hasOverdue) {
     alertTier = 'overdue';
@@ -167,6 +172,10 @@ export const DynamicDueAlert: React.FC<DynamicDueAlertProps> = ({
     alertTier = 'upcoming';
   } else {
     alertTier = 'all_settled';
+  }
+
+  if (suppressDisconnectionNoticeCard && (alertTier === 'critical_overdue' || alertTier === 'overdue')) {
+    return null;
   }
 
   // 1. ALL BILLS SETTLED STATE
@@ -317,7 +326,7 @@ export const DynamicDueAlert: React.FC<DynamicDueAlertProps> = ({
                 <span>{isCritical ? 'Final Disconnection Notice' : 'Overdue Balance Notice'}</span>
               </span>
               <span aria-hidden="true" className="text-slate-600">·</span>
-              <span className="text-slate-300 tabular-nums">{effectiveOverdueBills.length} Cycle(s) Past Due</span>
+              <span className="text-slate-300 tabular-nums">{canonical.overdueCycles || effectiveOverdueBills.length} Cycle(s) Past Due</span>
               <span aria-hidden="true" className="text-slate-600">·</span>
               <span className="font-mono tabular-nums text-slate-400">Account #{consumerRecord.accountNumber}</span>
             </div>
@@ -333,9 +342,9 @@ export const DynamicDueAlert: React.FC<DynamicDueAlertProps> = ({
               </h3>
               <p className="text-sm text-slate-200 leading-[1.6]">
                 {isCritical
-                  ? 'Your water account has 3 or more unpaid billing cycles (or 90+ days overdue). Settle immediately or upload your cashier receipt to avoid physical line disconnection.'
-                  : effectiveOverdueBills.length >= 2
-                    ? `You have ${effectiveOverdueBills.length} overdue billing cycles totaling ₱${overdueTotalNet.toFixed(2)}. Standard 10% late surcharge applies. Please settle promptly to prevent service disconnection.`
+                  ? 'Your water account has 3 or more unpaid billing cycles (or 90+ days overdue). Partial payments are not accepted under Disconnection — full balance settlement is required immediately to avoid physical line disconnection.'
+                  : (canonical.overdueCycles >= 2 || isDisconnectionLocked)
+                    ? `You have ${Math.max(2, canonical.overdueCycles)} overdue billing cycles totaling ₱${overdueTotalNet.toFixed(2)}. Standard 10% late surcharge applies. Partial payments are not accepted once Disconnection Notice applies — settle your full balance promptly.`
                     : `Your water statement passed its due date (${formattedDueDate}). Standard 10% late surcharge applies. Please settle promptly to prevent service interruption.`}
               </p>
             </div>
@@ -450,6 +459,8 @@ export const DynamicDueAlert: React.FC<DynamicDueAlertProps> = ({
             <p className="text-sm text-slate-200 leading-[1.6]">
               {latestSt.isPartial
                 ? `Your partial payment of ₱${paidLatestAmt.toFixed(2)} for ${latestReading.billingPeriod} (${latestReading.consumption} m³) has been credited against your ₱${grossLatestCost.toFixed(2)} statement. Remaining balance of ₱${netLatestDue.toFixed(2)} is due on ${formattedDueDate}.`
+                : latestReading.consumption === 0 && latestSt.basicCharge === 0 && latestSt.arrears > 0
+                ? `Your ${latestReading.billingPeriod} reading logged 0 m³ new usage (₱0.00 current water charge). The ₱${netLatestDue.toFixed(2)} balance reflects unpaid prior arrears carried forward and is due on ${formattedDueDate}.`
                 : isDueToday
                 ? `Today (${formattedDueDate}) is the final payment cutoff for your ${latestReading.billingPeriod} consumption (${latestReading.consumption} m³). Pay online or upload your cashier receipt to avoid the 10% late surcharge.`
                 : isDueSoon

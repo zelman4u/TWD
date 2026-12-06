@@ -114,6 +114,7 @@ import {
   isConsumerExtensionActive as checkConsumerExtensionActive,
   isOfficialBaselineSchemaConfig,
   isOfficialBillIssued,
+  normalizeConsumerStatus,
   sanitizeWaterTariffConfig,
   saveActiveTariffConfig,
   WaterTariffConfig
@@ -1413,11 +1414,11 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                 const remoteTs = matchedRemote.statusUpdatedAt ? Date.parse(matchedRemote.statusUpdatedAt) || 0 : 0;
                 const remoteStatus =
                   matchedRemote.status && !isPendingConsumerStatus(matchedRemote.status)
-                    ? ((matchedRemote.status as string) === 'disconnection_notice' ? 'Disconnection Notice' : matchedRemote.status)
+                    ? normalizeConsumerStatus(matchedRemote.status, matchedRemote.isDisconnected)
                     : 'active';
                 const localStatus =
                   localRec?.status && !isPendingConsumerStatus(localRec.status)
-                    ? ((localRec.status as string) === 'disconnection_notice' ? 'Disconnection Notice' : localRec.status)
+                    ? normalizeConsumerStatus(localRec.status, localRec.isDisconnected)
                     : 'active';
                 const remoteZeroActive =
                   remoteStatus === 'active' &&
@@ -1477,6 +1478,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                   businessType: profSrc.businessType ?? profFb.businessType,
                   ...(maxProfTs > 0 ? { profileUpdatedAt: new Date(maxProfTs).toISOString() } : {}),
                   status: chosenStatus,
+                  isDisconnected: chosenStatus === 'disconnected',
                   statusUpdatedAt:
                     Math.max(localTs, remoteTs) > 0
                       ? new Date(Math.max(localTs, remoteTs)).toISOString()
@@ -1517,9 +1519,28 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
               const localTs = localRec?.statusUpdatedAt ? Date.parse(localRec.statusUpdatedAt) || 0 : 0;
               const remoteTs = matchedRemote.statusUpdatedAt ? Date.parse(matchedRemote.statusUpdatedAt) || 0 : 0;
               const useLocalStatus = localTs > remoteTs && !(matchedRemote.status === 'active' && Number(matchedRemote.outstandingBalance ?? 0) <= 0.5);
+
+              const localProfTs = localRec?.profileUpdatedAt ? Date.parse(localRec.profileUpdatedAt) || 0 : 0;
+              const remoteProfTs = matchedRemote.profileUpdatedAt ? Date.parse(matchedRemote.profileUpdatedAt) || 0 : 0;
+              const keepLocalProf = localProfTs > remoteProfTs;
+              const profSrc = keepLocalProf ? localRec : matchedRemote;
+              const profFb = keepLocalProf ? matchedRemote : localRec;
+              const maxProfTs = Math.max(localProfTs, remoteProfTs);
+
               targetConsumer = {
                 ...localRec,
                 ...matchedRemote,
+                name: profSrc.name || profFb.name,
+                address: profSrc.address || profFb.address,
+                barangay: profSrc.barangay || profFb.barangay,
+                barangayId: profSrc.barangayId || profFb.barangayId,
+                sitioZone: profSrc.sitioZone ?? profFb.sitioZone,
+                contactNumber: profSrc.contactNumber ?? profFb.contactNumber ?? '',
+                email: profSrc.email || profFb.email || '',
+                householdInfo: profSrc.householdInfo ?? profFb.householdInfo,
+                businessName: profSrc.businessName ?? profFb.businessName,
+                businessType: profSrc.businessType ?? profFb.businessType,
+                ...(maxProfTs > 0 ? { profileUpdatedAt: new Date(maxProfTs).toISOString() } : {}),
                 ...(useLocalStatus ? { status: localRec.status } : {})
               };
               currentLocal[idx] = targetConsumer;
@@ -1544,26 +1565,42 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
 
       if (shouldRunRemoteResolve) {
         lastAccountResolveRef.current = now;
-        // 1a. Direct Cloud Firestore resolution (skipped cleanly if read quota is in cooldown)
-        if (!isFirestoreReadQuotaExceeded()) {
-          resolveConsumerAccountInFirestore(resolvePayload)
-            .then(fsResolved => {
-              if (fsResolved) applyRemoteResolution(fsResolved);
-            })
-            .catch(() => {});
-        }
-
-        // 1b. Authoritative account & notification resolution against backend API
+        // 1a. Authoritative account & notification resolution against backend API first
         safeBackendFetch('/api/consumers/resolve-account', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'x-portal': 'consumer' },
           body: JSON.stringify(resolvePayload)
         })
-          .then(res => (res ? res.json() : null))
+          .then(res => (res && res.ok ? res.json() : null))
           .then(resolvedData => {
-            if (resolvedData?.success) applyRemoteResolution(resolvedData);
+            if (resolvedData?.success && resolvedData.consumer) {
+              applyRemoteResolution(resolvedData);
+              return;
+            }
+            // 1b. Fallback to Cloud Firestore ONLY if backend did not resolve a consumer (prevents 429 runQuery storms)
+            if (
+              !isFirestoreReadQuotaExceeded() &&
+              (!silent || !isConsumerRecordIssued(consumerRecordRef.current))
+            ) {
+              resolveConsumerAccountInFirestore(resolvePayload)
+                .then(fsResolved => {
+                  if (fsResolved) applyRemoteResolution(fsResolved);
+                })
+                .catch(() => {});
+            }
           })
-          .catch(() => {});
+          .catch(() => {
+            if (
+              !isFirestoreReadQuotaExceeded() &&
+              (!silent || !isConsumerRecordIssued(consumerRecordRef.current))
+            ) {
+              resolveConsumerAccountInFirestore(resolvePayload)
+                .then(fsResolved => {
+                  if (fsResolved) applyRemoteResolution(fsResolved);
+                })
+                .catch(() => {});
+            }
+          });
       }
 
       const consumers = mockDb.getConsumers();
@@ -1703,12 +1740,14 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
         let shouldCommitRecordAtEnd = false;
 
         if (nowIssued) {
-          const normalizedRecord: Consumer =
-            isPendingConsumerStatus(record.status)
-              ? { ...record, status: 'active' }
-              : (record.status as string) === 'disconnection_notice'
-                ? { ...record, status: 'Disconnection Notice' }
-                : record;
+          const normalizedStatus = isPendingConsumerStatus(record.status)
+            ? 'active'
+            : normalizeConsumerStatus(record.status, record.isDisconnected);
+          const normalizedRecord: Consumer = {
+            ...record,
+            status: normalizedStatus,
+            isDisconnected: normalizedStatus === 'disconnected',
+          };
           record = normalizedRecord;
 
           const normalizedAccUpper = record.accountNumber.trim().toUpperCase();
@@ -2016,14 +2055,14 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
         });
 
         // 2. Official 2-Month Disconnection & Cutting Notice Check (strictly requires genuine unpaid overdue cycles > ₱0.50)
-        // CRITICAL: When a consumer makes a partial payment, the critical disconnection warning HALTS!
-        const hasPartialGoodwill = canonicalDelinquency.hasPartialGoodwill;
+        // Disconnection Notice remains active until full balance settlement or approved extension
         const has2MonthsOverdue = canonicalDelinquency.isGracePeriodNoticeEligible;
 
         // Extension check: if consumer has an active extension granted, notice is deferred
         const isExtensionActive = checkConsumerExtensionActive(record);
 
-        const isCurrentlyNotice = record.status === 'Disconnection Notice' || (record.status as string) === 'disconnection_notice';
+        const recordNormStatus = normalizeConsumerStatus(record.status, record.isDisconnected);
+        const isCurrentlyNotice = recordNormStatus === 'Disconnection Notice';
         const hasCompletedAllBillSyncs =
           hasCompletedFirstRemoteBillSyncRef.current && hasCompletedFirestoreReadingsSyncRef.current;
         const expectedUnpaidCycles = Number(record.unpaidCyclesCount || 0);
@@ -2037,8 +2076,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
           (issuedBills.length > 0 || Number(record.outstandingBalance || 0) <= 0.5);
         const shouldAutoRestoreNotice =
           isCurrentlyNotice &&
-          (hasPartialGoodwill ||
-            isConfirmedZeroOrSettled ||
+          (isConfirmedZeroOrSettled ||
             (hasCompletedAllBillSyncs &&
               !missingExpectedBillLedger &&
               issuedBills.length > 0 &&
@@ -2049,6 +2087,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
           record = {
             ...record,
             status: 'active',
+            isDisconnected: false,
             statusUpdatedAt: restoredIso,
             disconnectionNoticeDate: undefined,
             disconnectionCutoffDate: undefined,
@@ -2059,10 +2098,11 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
           shouldCommitRecordAtEnd = true;
           const currentAll = mockDb.getConsumers();
           const target = currentAll.find(c => c.accountNumber === record.accountNumber);
-          if (target && (target.status === 'Disconnection Notice' || (target.status as string) === 'disconnection_notice')) {
+          if (target && normalizeConsumerStatus(target.status, target.isDisconnected) === 'Disconnection Notice') {
             const restoredRec: Consumer = {
               ...target,
               status: 'active' as const,
+              isDisconnected: false,
               statusUpdatedAt: restoredIso,
               disconnectionNoticeDate: undefined,
               disconnectionCutoffDate: undefined,
@@ -2081,12 +2121,13 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
           has2MonthsOverdue &&
           canonicalDelinquency.outstandingBalance > 0.5 &&
           !isExtensionActive &&
-          record.status !== 'disconnected' &&
-          record.status !== 'Disconnection Notice'
+          recordNormStatus !== 'disconnected' &&
+          recordNormStatus !== 'Disconnection Notice'
         ) {
           record = {
             ...record,
             status: 'Disconnection Notice',
+            isDisconnected: false,
             statusUpdatedAt: record.statusUpdatedAt || new Date().toISOString(),
             unpaidCyclesCount: canonicalDelinquency.overdueCycles,
           };
@@ -2130,8 +2171,8 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
               consumerId: record.id,
               userId: record.linkedUserId || currentUser.id,
               consumerEmail: record.email || currentUser.email,
-              title: `CRITICAL: 2-Month Disconnection & Cutting Order Notice`,
-              message: `Your water account #${record.accountNumber} has unpaid statements exceeding 2 consecutive months. In accordance with Tagoloan Water District policy, a physical curb-stop disconnection order is pending. You may request a days extension or pay at least 50% partial or upload your office receipt immediately to stop cutting.`,
+              title: `CRITICAL: Disconnection & Cutting Order Notice`,
+              message: `Your water account #${record.accountNumber} has unpaid statements exceeding ${Math.max(2, canonicalDelinquency.overdueCycles)} billing cycles. In accordance with Tagoloan Water District policy, partial payments are not accepted under Disconnection Notice — please settle the full balance of ₱${canonicalDelinquency.outstandingBalance.toFixed(2)} or submit an extension request immediately.`,
               type: 'disconnection',
               readingId: primaryOverdue.id,
               billingPeriod: primaryOverdue.billingPeriod,
@@ -2201,7 +2242,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
           })
           .catch(() => {});
 
-        if (!isFirestoreReadQuotaExceeded() && (!silent || nowMs - lastFirestoreTariffSyncRef.current >= 120000)) {
+        if (!isFirestoreReadQuotaExceeded() && (!silent || nowMs - lastFirestoreTariffSyncRef.current >= 300000)) {
           lastFirestoreTariffSyncRef.current = nowMs;
           fetchTariffConfigFromFirestore()
             .then(fsTariff => {
@@ -3070,19 +3111,22 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
   // Guard Disconnection Notice display strictly against zero-balance or active extensions,
   // while keeping header status badge in lockstep with canonical delinquent billing cycles
   const isConsumerExtensionActive = checkConsumerExtensionActive(consumerRecord);
+  const normalizedConsumerStatus = consumerRecord
+    ? normalizeConsumerStatus(consumerRecord.status, consumerRecord.isDisconnected)
+    : 'pending_approval';
   const isNoticeDerivedFromBills = Boolean(
     consumerRecord &&
-      consumerRecord.status !== 'disconnected' &&
+      normalizedConsumerStatus !== 'disconnected' &&
       !isConsumerExtensionActive &&
       outstandingSum > 0.5 &&
       delinquencySummary.isGracePeriodNoticeEligible
   );
   const hasActiveDisconnectionNotice = Boolean(
     consumerRecord &&
-      consumerRecord.status !== 'disconnected' &&
+      normalizedConsumerStatus !== 'disconnected' &&
       !isConsumerExtensionActive &&
       (isNoticeDerivedFromBills ||
-        ((consumerRecord.status === 'Disconnection Notice' || (consumerRecord.status as string) === 'disconnection_notice') &&
+        (normalizedConsumerStatus === 'Disconnection Notice' &&
           !hasCompletedFirstRemoteBillSyncRef.current &&
           Number(consumerRecord.outstandingBalance || 0) > 0.5))
   );
@@ -3998,21 +4042,21 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
               </span>
             ) : (
               <span className={`inline-flex items-center space-x-1 px-1.5 py-0.5 rounded text-[9px] font-black uppercase border ${
-                consumerRecord.status === 'disconnected'
+                normalizedConsumerStatus === 'disconnected'
                   ? 'bg-rose-500/15 text-rose-400 border-rose-500/30'
                   : hasActiveDisconnectionNotice
                   ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
                   : 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
               }`}>
                 <span className={`h-1.5 w-1.5 rounded-full ${
-                  consumerRecord.status === 'disconnected'
+                  normalizedConsumerStatus === 'disconnected'
                     ? 'bg-rose-400'
                     : hasActiveDisconnectionNotice
                     ? 'bg-amber-400'
                     : 'bg-emerald-400'
                 }`}></span>
                 <span>
-                  {consumerRecord.status === 'disconnected'
+                  {normalizedConsumerStatus === 'disconnected'
                     ? 'Disconnected (Inactive)'
                     : hasActiveDisconnectionNotice
                     ? 'Disconnection Notice'
@@ -4765,7 +4809,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
             /* OFFICIAL IDENTIFIERS ACTIVE BANNER */
             <div className="space-y-4">
               <div className={`rounded-3xl p-6 sm:p-7 text-white shadow-lg relative overflow-hidden ${
-                consumerRecord.status === 'disconnected'
+                normalizedConsumerStatus === 'disconnected'
                   ? 'bg-gradient-to-r from-rose-950 via-slate-900 to-slate-900 border border-rose-700/60'
                   : hasActiveDisconnectionNotice
                   ? 'bg-gradient-to-r from-amber-950 via-slate-900 to-blue-950 border border-amber-600/50'
@@ -4781,13 +4825,13 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                       </span>
                       <span aria-hidden="true" className="text-blue-200/70">·</span>
                       <span className={
-                        consumerRecord.status === 'disconnected'
+                        normalizedConsumerStatus === 'disconnected'
                           ? 'text-rose-400 font-bold flex items-center gap-1'
                           : hasActiveDisconnectionNotice
                           ? 'text-amber-300 font-bold flex items-center gap-1'
                           : 'text-emerald-200 font-bold'
                       }>
-                        {consumerRecord.status === 'disconnected' ? (
+                        {normalizedConsumerStatus === 'disconnected' ? (
                           <>
                             <span className="h-1.5 w-1.5 rounded-full bg-rose-400"></span>
                             Water Service Disconnected (Inactive Account)
@@ -4795,7 +4839,9 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                         ) : hasActiveDisconnectionNotice ? (
                           <>
                             <span className="h-1.5 w-1.5 rounded-full bg-amber-400"></span>
-                            Disconnection Notice (2 Months Unpaid)
+                            {delinquencySummary.isCriticalDisconnectionEligible || delinquencySummary.overdueCycles >= 3 || delinquencySummary.maxDaysOverdue >= 90
+                              ? `Final Disconnection Notice (${Math.max(3, delinquencySummary.overdueCycles)} Cycles Past Due)`
+                              : `Disconnection Notice (${Math.max(2, delinquencySummary.overdueCycles)} Cycles Unpaid)`}
                           </>
                         ) : (
                           'Line Active'
@@ -4839,7 +4885,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
               </div>
 
               {/* DISCONNECTED INACTIVE ACCOUNT BANNER */}
-              {consumerRecord.status === 'disconnected' && (
+              {normalizedConsumerStatus === 'disconnected' && (
                 <div className="p-6 rounded-2xl bg-slate-900 border border-rose-500/45 text-slate-100 space-y-4 shadow-lg">
                   <div className="flex items-start gap-3.5">
                     <div className="p-2.5 bg-rose-500/15 text-rose-400 rounded-xl border border-rose-500/30 shrink-0 mt-0.5">
@@ -4893,22 +4939,31 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                 </div>
               )}
 
-              {/* 2-MONTH DISCONNECTION NOTICE & EXTENSION REQUEST BANNER */}
-              {hasActiveDisconnectionNotice && (
-                <div className="p-6 rounded-2xl bg-slate-900 border border-amber-500/45 text-slate-100 space-y-4 shadow-lg">
+              {/* UNIFIED DISCONNECTION NOTICE & EXTENSION REQUEST BANNER */}
+              {hasActiveDisconnectionNotice && (() => {
+                const noticeCycles = Math.max(2, delinquencySummary.overdueCycles || Number(consumerRecord.unpaidCyclesCount || 2));
+                const noticeDays = Math.max(60, delinquencySummary.maxDaysOverdue || Number(consumerRecord.gracePeriodOverdueDays || 60));
+                const isFinalCycle =
+                  delinquencySummary.isCriticalDisconnectionEligible || noticeCycles >= 3 || noticeDays >= 90;
+                return (
+                <div className={`p-6 rounded-2xl bg-slate-900 border ${isFinalCycle ? 'border-rose-500/50' : 'border-amber-500/45'} text-slate-100 space-y-4 shadow-lg`}>
                   <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
                     <div className="flex items-start gap-3.5 min-w-0">
-                      <div className="p-2.5 bg-amber-500/15 text-amber-400 rounded-xl border border-amber-500/30 shrink-0 mt-0.5">
-                        <AlertTriangle className="h-5 w-5" />
+                      <div className={`p-2.5 rounded-xl border shrink-0 mt-0.5 ${isFinalCycle ? 'bg-rose-500/15 text-rose-400 border-rose-500/30' : 'bg-amber-500/15 text-amber-400 border-amber-500/30'}`}>
+                        {isFinalCycle ? <AlertOctagon className="h-5 w-5" /> : <AlertTriangle className="h-5 w-5" />}
                       </div>
                       <div className="space-y-1 min-w-0">
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-400">
-                          <span className="font-semibold text-amber-300">Disconnection Notice</span>
+                          <span className={`font-semibold ${isFinalCycle ? 'text-rose-400' : 'text-amber-300'}`}>
+                            {isFinalCycle ? 'Final Disconnection Notice' : 'Disconnection Notice'}
+                          </span>
                           <span aria-hidden="true" className="text-slate-600">·</span>
-                          <span>2-Month Grace Period Exceeded</span>
+                          <span className="tabular-nums">{noticeCycles} Cycle(s) Past Due ({noticeDays} Days Overdue)</span>
+                          <span aria-hidden="true" className="text-slate-600">·</span>
+                          <span className="font-mono tabular-nums text-white font-semibold">Full Balance: ₱{outstandingSum.toFixed(2)}</span>
                         </div>
                         <h4 className="text-base sm:text-lg font-bold text-white leading-snug">
-                          Unpaid Statements Exceed 2 Billing Cycles (60 Days Overdue)
+                          Unpaid Statements Exceed {noticeCycles} Billing Cycles — Full Settlement Required
                         </h4>
                       </div>
                     </div>
@@ -4928,8 +4983,36 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                   </div>
 
                   <p className="text-sm text-slate-200 leading-[1.6] max-w-3xl">
-                    To avoid physical meter disconnection and reconnection fees, please settle your account balance, make a partial payment of at least 50%, or submit an extension request for administration review.
+                    Partial payments are not accepted under Disconnection Notice — full balance settlement of{' '}
+                    <strong className="font-mono tabular-nums text-white">₱{outstandingSum.toFixed(2)}</strong> is required (or submit an extension request for administration review) to avoid physical meter disconnection and reconnection fees.
                   </p>
+
+                  {overdueBills.length > 0 && (() => {
+                    const bannerIncMap = computeAccountBillIncrementalMap(
+                      billedReadings,
+                      consumerRecord.accountNumber,
+                      consumerRecord.consumerType
+                    );
+                    return (
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      {overdueBills.slice(0, 4).map((b, idx) => {
+                        const bSt = getCanonicalBillSettlement(b, consumerRecord.consumerType);
+                        const bInc = bannerIncMap.get(String(b.id));
+                        const pillDue = bInc ? bInc.incrementalRemaining : bSt.remainingBalance;
+                        return (
+                          <div
+                            key={`banner-overdue-${b.id || idx}`}
+                            className="text-xs bg-slate-950/80 border border-slate-800 px-3 py-1.5 rounded-xl flex items-center gap-2"
+                          >
+                            <span className="font-semibold text-slate-300">{b.billingPeriod}</span>
+                            <span className="font-mono tabular-nums font-bold text-white">₱{pillDue.toFixed(2)}</span>
+                            <span className="text-slate-400">({b.dueDate || 'Past Due'})</span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                    );
+                  })()}
 
                   <div className="flex flex-wrap items-center gap-2.5 pt-1">
                     {consumerRecord.extensionStatus !== 'approved' && (
@@ -4948,7 +5031,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                       className="px-4 py-2.5 bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-xl text-xs transition cursor-pointer flex items-center gap-1.5 shadow whitespace-nowrap shrink-0"
                     >
                       <CreditCard className="h-3.5 w-3.5" />
-                      <span>Pay Bills Now</span>
+                      <span>Settle Full Balance (₱{outstandingSum.toFixed(2)})</span>
                     </button>
                     <button
                       type="button"
@@ -4960,7 +5043,8 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                     </button>
                   </div>
                 </div>
-              )}
+                );
+              })()}
             </div>
           )
         )}
@@ -4990,6 +5074,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                 readings={billedReadings}
                 overdueBills={overdueBills}
                 unpaidBills={unpaidBills}
+                suppressDisconnectionNoticeCard={hasActiveDisconnectionNotice || normalizedConsumerStatus === 'disconnected'}
                 onPayNow={(reading, mode) => handleOpenSimulatedPayment(reading, mode || 'full')}
                 onViewBillDetails={(reading) => {
                   setBillDetailsReading(reading);
@@ -5046,6 +5131,7 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
             {/* SPOTLIGHT: METER READING & BILL ISSUED NOTIFICATION FOCUS CARD */}
             {spotlightReading && isOfficialBillIssued(spotlightReading) && (() => {
               const spotSt = getCanonicalBillSettlement(spotlightReading, consumerRecord?.consumerType);
+              const isZeroUsageCarryForward = spotlightReading.consumption === 0 && spotSt.basicCharge === 0 && spotSt.arrears > 0;
               return (
               <div 
                 className="bg-slate-900 border border-sky-500/45 rounded-2xl p-5 shadow-lg relative overflow-hidden animate-fade-in text-slate-100"
@@ -5073,10 +5159,18 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                       Official Meter Reading for {spotlightReading.billingPeriod}
                     </h3>
                     <p className="text-xs text-slate-300 max-w-2xl leading-relaxed">
-                      Your meter reading was approved by Administration. Baseline Dial <strong className="text-slate-100 font-mono tabular-nums">{formatOdometerReading(spotlightReading.previousReading)}</strong> to Present Dial <strong className="text-white font-mono tabular-nums">{formatOdometerReading(spotlightReading.presentReading ?? spotlightReading.currentReading)}</strong> yielded <strong className="text-sky-300 font-mono tabular-nums">{spotlightReading.consumption} m³</strong> net usage with a gross bill of <strong className="text-emerald-400 font-mono tabular-nums">₱{spotSt.grossTotal.toFixed(2)}</strong>
-                      {spotSt.isPartial ? (
-                        <> (Credited: <strong className="text-emerald-300 font-mono tabular-nums">₱{spotSt.paidAmount.toFixed(2)}</strong> · Remaining Due: <strong className="text-amber-300 font-mono tabular-nums">₱{spotSt.remainingBalance.toFixed(2)}</strong>)</>
-                      ) : null}.
+                      {isZeroUsageCarryForward ? (
+                        <>
+                          Your meter reading was approved by Administration. Baseline Dial <strong className="text-slate-100 font-mono tabular-nums">{formatOdometerReading(spotlightReading.previousReading)}</strong> to Present Dial <strong className="text-white font-mono tabular-nums">{formatOdometerReading(spotlightReading.presentReading ?? spotlightReading.currentReading)}</strong> logged <strong className="text-sky-300 font-mono tabular-nums">0 m³</strong> current usage (<strong className="text-slate-200 font-mono tabular-nums">₱0.00</strong> current water charge) and carries forward <strong className="text-amber-300 font-mono tabular-nums">₱{spotSt.arrears.toFixed(2)}</strong> in prior unpaid arrears (total due <strong className="text-emerald-400 font-mono tabular-nums">₱{spotSt.grossTotal.toFixed(2)}</strong>).
+                        </>
+                      ) : (
+                        <>
+                          Your meter reading was approved by Administration. Baseline Dial <strong className="text-slate-100 font-mono tabular-nums">{formatOdometerReading(spotlightReading.previousReading)}</strong> to Present Dial <strong className="text-white font-mono tabular-nums">{formatOdometerReading(spotlightReading.presentReading ?? spotlightReading.currentReading)}</strong> yielded <strong className="text-sky-300 font-mono tabular-nums">{spotlightReading.consumption} m³</strong> net usage with a gross bill of <strong className="text-emerald-400 font-mono tabular-nums">₱{spotSt.grossTotal.toFixed(2)}</strong>
+                          {spotSt.isPartial ? (
+                            <> (Credited: <strong className="text-emerald-300 font-mono tabular-nums">₱{spotSt.paidAmount.toFixed(2)}</strong> · Remaining Due: <strong className="text-amber-300 font-mono tabular-nums">₱{spotSt.remainingBalance.toFixed(2)}</strong>)</>
+                          ) : null}.
+                        </>
+                      )}
                     </p>
                   </div>
 
@@ -8382,17 +8476,17 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
                     <div className="py-2.5 flex justify-between">
                       <span className="text-slate-400">Connection Status:</span>
                       <span className={`font-bold capitalize ${
-                        consumerRecord.status === 'disconnected'
+                        normalizedConsumerStatus === 'disconnected'
                           ? 'text-rose-400'
                           : hasActiveDisconnectionNotice
                           ? 'text-amber-300'
                           : 'text-emerald-400'
                       }`}>
-                        {consumerRecord.status === 'disconnected'
+                        {normalizedConsumerStatus === 'disconnected'
                           ? 'Disconnected'
                           : hasActiveDisconnectionNotice
                           ? 'Disconnection Notice'
-                          : consumerRecord.status}
+                          : normalizedConsumerStatus}
                       </span>
                     </div>
                   </div>
@@ -8800,15 +8894,18 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
             setConsumerRecord(prev => {
               const currentBal = computeAccountOutstandingBalance(allMockR, prev.accountNumber, prev.consumerType);
               const delinqAfter = evaluateCanonicalAccountDelinquency(allLocalR, prev, prev.consumerType);
+              const prevNormStatus = normalizeConsumerStatus(prev.status, prev.isDisconnected);
               const canRestoreActive =
-                prev.status !== 'disconnected' &&
-                (currentBal <= 0.5 || delinqAfter.hasPartialGoodwill || !delinqAfter.isGracePeriodNoticeEligible);
+                prevNormStatus !== 'disconnected' &&
+                (currentBal <= 0.5 || !delinqAfter.isGracePeriodNoticeEligible);
+              const nextStatus = canRestoreActive ? 'active' : prevNormStatus;
               const next: Consumer = {
                 ...prev,
                 outstandingBalance: currentBal,
+                status: nextStatus,
+                isDisconnected: nextStatus === 'disconnected',
                 ...(canRestoreActive
                   ? {
-                      status: 'active',
                       statusUpdatedAt: new Date().toISOString(),
                       disconnectionNoticeDate: undefined,
                       disconnectionCutoffDate: undefined,
@@ -8842,15 +8939,18 @@ export default function ConsumerPortal({ currentUser, onLogout }: ConsumerPortal
             setConsumerRecord(prev => {
               const currentBal = computeAccountOutstandingBalance(allMockR, prev.accountNumber, prev.consumerType);
               const delinqAfter = evaluateCanonicalAccountDelinquency(allLocalR, prev, prev.consumerType);
+              const prevNormStatus = normalizeConsumerStatus(prev.status, prev.isDisconnected);
               const canRestoreActive =
-                prev.status !== 'disconnected' &&
-                (currentBal <= 0.5 || delinqAfter.hasPartialGoodwill || !delinqAfter.isGracePeriodNoticeEligible);
+                prevNormStatus !== 'disconnected' &&
+                (currentBal <= 0.5 || !delinqAfter.isGracePeriodNoticeEligible);
+              const nextStatus = canRestoreActive ? 'active' : prevNormStatus;
               const next: Consumer = {
                 ...prev,
                 outstandingBalance: currentBal,
+                status: nextStatus,
+                isDisconnected: nextStatus === 'disconnected',
                 ...(canRestoreActive
                   ? {
-                      status: 'active',
                       statusUpdatedAt: new Date().toISOString(),
                       disconnectionNoticeDate: undefined,
                       disconnectionCutoffDate: undefined,

@@ -501,7 +501,7 @@ I provide operational assistance in **English, Tagalog, and Bisaya** for billing
           'Pila akong bayranan karon?',
           'Kinsa ka, Baymax?',
           'Unsaon pagdaginot sa tubig?',
-          'Unsa ang 50% partial payment rule?',
+          'Patakaran sa bayad ug Disconnection',
           'Asa dapit inyong opisina ug hotline?',
           'Joke bi, Baymax! 😄',
         ];
@@ -515,7 +515,7 @@ I provide operational assistance in **English, Tagalog, and Bisaya** for billing
           'Magkano ang aking bill ngayon?',
           'Sino ka, Baymax?',
           'Tips sa pagtipid ng tubig',
-          'Paano ang 50% partial payment?',
+          'Patakaran sa bayad at Disconnection',
           'Saan po ang inyong opisina at hotline?',
           'Mag-joke ka naman! 😄',
         ];
@@ -528,7 +528,7 @@ I provide operational assistance in **English, Tagalog, and Bisaya** for billing
         'How much is my current water bill?',
         'Who are you, Baymax?',
         '5 tips to save water',
-        'Explain the 50% partial payment rule',
+        'Explain billing & disconnection payment rules',
         'Where is TWD office located?',
         'Tell me a water joke! 😄',
       ];
@@ -663,7 +663,7 @@ I provide operational assistance in **English, Tagalog, and Bisaya** for billing
                   </div>
                   <p className="text-xs text-slate-200 leading-relaxed">
                     {isConsumer
-                      ? 'Ask about your water bill, 50% partial payment, or reporting a leak (EN / TL / Bisaya).'
+                      ? 'Ask about your water bill, disconnection policy, or reporting a leak (EN / TL / Bisaya).'
                       : 'Operational, arrears & billing guidance ready in EN, TL, and Bisaya.'}
                   </p>
                 </div>

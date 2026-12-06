@@ -410,7 +410,14 @@ interface MobileConsumerSync {
   lastReadingDate: string;
   meterSize?: string;
   consumerType: string;
-  status: "active" | "disconnected" | "maintenance" | "pending_approval" | "pending_installation" | "installation_not_scheduled" | "pending" | "inactive" | "Disconnection Notice";
+  status: "active" | "disconnected" | "blocked" | "archived" | "maintenance" | "pending_approval" | "pending_installation" | "installation_not_scheduled" | "pending" | "inactive" | "Disconnection Notice" | "disconnection_notice";
+  isDisconnected?: boolean;
+  disconnectedAt?: string;
+  disconnectionReason?: string;
+  isAvailableForAssumption?: boolean;
+  presentReading?: number;
+  currentReading?: number;
+  lastConsumption?: number;
   contactNumber?: string;
   email?: string;
   rfidTag?: string;
@@ -1028,6 +1035,7 @@ interface ServerConsumerReport {
   id: string;
   ticketNumber: string;
   accountNumber: string;
+  userId?: string;
   consumerName: string;
   consumerEmail?: string;
   consumerPhone?: string;
@@ -1739,7 +1747,8 @@ app.get(["/api/consumers", "/api/sync/pull", "/api/sync/consumers"], (req, res) 
     }
 
     if (status && typeof status === "string" && status.trim() !== "") {
-      list = list.filter(c => c.status === status);
+      const targetStatusNorm = normalizeConsumerStatusServer(status);
+      list = list.filter(c => normalizeConsumerStatusServer(c.status, c.isDisconnected) === targetStatusNorm);
     }
 
     res.json({
@@ -2149,7 +2158,9 @@ app.post("/api/consumers", (req, res) => {
       previousReading: Number(previousReading) || 0,
       lastReadingDate: lastReadingDate || new Date().toISOString().split("T")[0],
       consumerType: consumerType === "Commercial" ? "Commercial" : "Residential",
-      status: status || (cleanAcc && !cleanAcc.toUpperCase().startsWith("PENDING") ? "active" : "pending_approval"),
+      status: normalizeConsumerStatusServer(
+        status || (cleanAcc && !cleanAcc.toUpperCase().startsWith("PENDING") ? "active" : "pending_approval")
+      ),
       contactNumber: cleanPhone || contactNumber || "",
       email: cleanEmail,
       rfidTag: cleanRfid || "",
@@ -2161,13 +2172,28 @@ app.post("/api/consumers", (req, res) => {
       isRegistered: isRegistered !== undefined ? isRegistered : true
     };
 
-    // Find existing by AccountNumber OR Email OR linkedUserId OR matching Name
-    const idx = syncedConsumers.findIndex(c => 
-      (cleanAcc && c.accountNumber && c.accountNumber === cleanAcc) ||
-      (cleanEmail && c.email && c.email.toLowerCase() === cleanEmail) ||
-      (linkedUserId && c.linkedUserId && c.linkedUserId === linkedUserId) ||
-      (cleanName && c.name && c.name.trim().toLowerCase() === cleanName.toLowerCase())
-    );
+    // Find existing safely by AccountNumber OR Email OR linkedUserId (only match raw name when neither has conflicting unique identifiers)
+    const idx = syncedConsumers.findIndex(c => {
+      const cAcc = (c.accountNumber || "").trim().toUpperCase();
+      const cEmail = (c.email || "").trim().toLowerCase();
+      const cUid = (c.linkedUserId || "").trim();
+      if (cleanAcc && isIssuedAccountNumberServer(cleanAcc) && isIssuedAccountNumberServer(cAcc)) {
+        return cAcc === cleanAcc;
+      }
+      if (cleanEmail && cEmail && cEmail === cleanEmail) return true;
+      if (linkedUserId && cUid && cUid === linkedUserId) return true;
+      if (
+        cleanName &&
+        c.name &&
+        c.name.trim().toLowerCase() === cleanName.toLowerCase() &&
+        (!cleanEmail || !cEmail) &&
+        (!linkedUserId || !cUid) &&
+        (!isIssuedAccountNumberServer(cleanAcc) || !isIssuedAccountNumberServer(cAcc))
+      ) {
+        return true;
+      }
+      return false;
+    });
 
     const prevExisting = idx >= 0 ? { ...syncedConsumers[idx] } : null;
     const wasPreviouslyValidated = prevExisting ? isValidatedConsumerForReader(prevExisting) : false;
@@ -2176,7 +2202,19 @@ app.post("/api/consumers", (req, res) => {
     [cleanAcc, cleanEmail, linkedUserId].forEach(clearConsumerTombstoneServer);
 
     if (idx >= 0) {
-      syncedConsumers[idx] = { ...syncedConsumers[idx], ...record };
+      const mergedConsumer: MobileConsumerSync = {
+        ...syncedConsumers[idx],
+        ...record,
+        // Preserve canonical server-computed billing/disconnection/extension/profile fields when omitted
+        status: status
+          ? normalizeConsumerStatusServer(status, req.body?.isDisconnected ?? syncedConsumers[idx].isDisconnected)
+          : normalizeConsumerStatusServer(syncedConsumers[idx].status || record.status, syncedConsumers[idx].isDisconnected),
+        outstandingBalance:
+          req.body?.outstandingBalance !== undefined
+            ? Number(req.body.outstandingBalance) || 0
+            : syncedConsumers[idx].outstandingBalance,
+      };
+      syncedConsumers[idx] = mergedConsumer;
     } else {
       syncedConsumers.unshift(record);
     }
@@ -2529,12 +2567,28 @@ app.post(["/api/consumers/:identifier/issue-id", "/api/consumers/:identifier/app
     const identifier = (req.params.identifier || req.body.accountNumber || req.body.email || req.body.id || req.body.linkedUserId || "").toString().trim();
     const { accountNumber, meterNumber, meterSerialNumber, rfidTag, status, sitioZone, barangay } = req.body;
 
-    const idx = syncedConsumers.findIndex(c => 
-      (identifier && c.accountNumber === identifier) || 
-      (identifier && c.email && c.email.toLowerCase() === identifier.toLowerCase()) ||
-      (identifier && c.linkedUserId === identifier) ||
-      (req.body.name && c.name && c.name.toLowerCase() === req.body.name.toLowerCase())
-    );
+    const cleanReqEmail = String(req.body?.email || "").trim().toLowerCase();
+    const cleanReqUid = String(req.body?.linkedUserId || "").trim();
+    const idx = syncedConsumers.findIndex(c => {
+      const cAcc = String(c.accountNumber || "").trim();
+      const cEmail = String(c.email || "").trim().toLowerCase();
+      const cUid = String(c.linkedUserId || "").trim();
+      if (identifier && cAcc && cAcc.toUpperCase() === identifier.toUpperCase()) return true;
+      if (identifier && cEmail && cEmail === identifier.toLowerCase()) return true;
+      if (identifier && cUid && cUid === identifier) return true;
+      if (cleanReqEmail && cEmail && cEmail === cleanReqEmail) return true;
+      if (cleanReqUid && cUid && cUid === cleanReqUid) return true;
+      if (
+        req.body.name &&
+        c.name &&
+        c.name.toLowerCase() === String(req.body.name).toLowerCase() &&
+        (!cleanReqEmail || !cEmail || cEmail === cleanReqEmail) &&
+        (!cleanReqUid || !cUid || cUid === cleanReqUid)
+      ) {
+        return true;
+      }
+      return false;
+    });
 
     if (idx < 0) {
       return res.status(404).json({
@@ -2664,12 +2718,60 @@ app.delete("/api/consumers/:identifier", (req, res) => {
     });
 
     // Purge pending readings & billing records tied strictly to the terminated consumer
-    if (purgedAccounts.size > 0 || normIdent) {
+    const purgedEmails = new Set<string>();
+    const purgedUids = new Set<string>();
+    if (normIdent) {
+      if (normIdent.includes("@")) purgedEmails.add(normIdent);
+      purgedUids.add(normIdent);
+    }
+    matchedConsumers.forEach(c => {
+      const e = normalizeConsumerTombstoneIdServer(c.email);
+      const u = normalizeConsumerTombstoneIdServer(c.linkedUserId);
+      const idn = normalizeConsumerTombstoneIdServer(c.id);
+      if (e) purgedEmails.add(e);
+      if (u) purgedUids.add(u);
+      if (idn) purgedUids.add(idn);
+    });
+
+    if (purgedAccounts.size > 0 || purgedEmails.size > 0 || purgedUids.size > 0 || normIdent) {
       pendingMobileReadings = pendingMobileReadings.filter(r => {
         const rAcc = normalizeConsumerTombstoneIdServer(r.accountNumber);
         const drop = Boolean(rAcc && (rAcc === normIdent || purgedAccounts.has(rAcc)));
         if (drop && r.id) deletedServerReadingIds.add(String(r.id).trim());
         return !drop;
+      });
+      inMemoryInstallations = inMemoryInstallations.filter(inst => {
+        if (!inst) return false;
+        const iAcc = normalizeConsumerTombstoneIdServer(inst.assignedAccountNumber || inst.issuedAccountNumber || inst.accountNumber);
+        const iEmail = normalizeConsumerTombstoneIdServer(inst.consumerEmail);
+        const iUid = normalizeConsumerTombstoneIdServer(inst.linkedUserId || inst.userId || inst.consumerId);
+        const iApp = normalizeConsumerTombstoneIdServer(inst.applicationNumber);
+        if (iAcc && (iAcc === normIdent || purgedAccounts.has(iAcc))) return false;
+        if (iEmail && purgedEmails.has(iEmail)) return false;
+        if (iUid && purgedUids.has(iUid)) return false;
+        if (iApp && matchedConsumers.some(mc => normalizeConsumerTombstoneIdServer(mc.applicationNumber) === iApp)) return false;
+        return true;
+      });
+      inMemoryReports = inMemoryReports.filter(rep => {
+        if (!rep) return false;
+        const repAcc = normalizeConsumerTombstoneIdServer(rep.accountNumber);
+        const repEmail = normalizeConsumerTombstoneIdServer(rep.consumerEmail);
+        const repUid = normalizeConsumerTombstoneIdServer(rep.userId);
+        if (repAcc && (repAcc === normIdent || purgedAccounts.has(repAcc))) return false;
+        if (repEmail && purgedEmails.has(repEmail)) return false;
+        if (repUid && purgedUids.has(repUid)) return false;
+        return true;
+      });
+      inMemoryNotifications = inMemoryNotifications.filter(n => {
+        if (!n) return false;
+        const nAcc = normalizeConsumerTombstoneIdServer(n.accountNumber);
+        if (nAcc === "all" || nAcc === "broadcast" || nAcc === "district") return true;
+        const nEmail = normalizeConsumerTombstoneIdServer(n.consumerEmail);
+        const nUid = normalizeConsumerTombstoneIdServer(n.userId || n.consumerId);
+        if (nAcc && (nAcc === normIdent || purgedAccounts.has(nAcc))) return false;
+        if (nEmail && purgedEmails.has(nEmail)) return false;
+        if (nUid && purgedUids.has(nUid)) return false;
+        return true;
       });
       let billingsModified = false;
       for (const [key, rec] of Array.from(reconciledBillingRecords.entries())) {
@@ -2801,11 +2903,22 @@ app.post("/api/consumers/reconcile", (req, res) => {
         const scUid = (sc.linkedUserId || "").trim();
         const scName = (sc.name || "").trim().toLowerCase();
 
-        if (icIssued && isIssuedAccountNumberServer(scAcc) && icAcc === scAcc) return true;
+        if (icIssued && isIssuedAccountNumberServer(scAcc)) {
+          return icAcc === scAcc;
+        }
         if (icEmail && scEmail && icEmail === scEmail) return true;
         if (icUid && scUid && icUid === scUid) return true;
         if (icPhone && scPhone && icPhone.length === 11 && icPhone === scPhone) return true;
-        if (icName && scName && icName === scName && (!icEmail || !scEmail || icEmail === scEmail)) return true;
+        if (
+          icName &&
+          scName &&
+          icName === scName &&
+          (!icEmail || !scEmail) &&
+          (!icUid || !scUid) &&
+          (!icPhone || !scPhone)
+        ) {
+          return true;
+        }
         return false;
       });
 
@@ -2951,12 +3064,42 @@ app.post("/api/consumers/reconcile", (req, res) => {
             newlyConfirmedBroadcasts.push({ consumer: merged, notification: ensuredNotif });
           }
         } else if (!existingIssued) {
-          syncedConsumers[matchIdx] = {
+          const exProfTs = existing.profileUpdatedAt ? Date.parse(existing.profileUpdatedAt) || 0 : 0;
+          const icProfTs = ic.profileUpdatedAt ? Date.parse(ic.profileUpdatedAt) || 0 : 0;
+          const keepExistingProfile = exProfTs > icProfTs;
+          const profOwner = keepExistingProfile ? existing : ic;
+          const profFb = keepExistingProfile ? ic : existing;
+          const maxProfTs = Math.max(exProfTs, icProfTs);
+          const mergedPending: MobileConsumerSync = {
             ...existing,
-            email: existing.email || icEmail,
-            contactNumber: existing.contactNumber || ic.contactNumber,
+            name: String(profOwner.name || profFb.name || existing.name || "").trim(),
+            address: profOwner.address || profFb.address || existing.address,
+            barangay: profOwner.barangay || profFb.barangay || existing.barangay,
+            barangayId: profOwner.barangayId || profFb.barangayId || existing.barangayId,
+            sitioZone: profOwner.sitioZone ?? profFb.sitioZone ?? existing.sitioZone,
+            contactNumber: profOwner.contactNumber ?? profFb.contactNumber ?? existing.contactNumber ?? "",
+            email: (profOwner.email || profFb.email || icEmail || existing.email || "").trim().toLowerCase(),
+            householdInfo: profOwner.householdInfo ?? profFb.householdInfo,
+            businessName: profOwner.businessName ?? profFb.businessName,
+            businessType: profOwner.businessType ?? profFb.businessType,
+            ...(maxProfTs > 0 ? { profileUpdatedAt: new Date(maxProfTs).toISOString() } : {}),
             linkedUserId: existing.linkedUserId || icUid
           };
+          syncedConsumers[matchIdx] = mergedPending;
+          const pUserIdx = syncedPortalUsers.findIndex(u =>
+            (mergedPending.linkedUserId && u.id === mergedPending.linkedUserId) ||
+            (existing.email && u.email && u.email.toLowerCase() === existing.email.toLowerCase()) ||
+            (mergedPending.email && u.email && u.email.toLowerCase() === mergedPending.email.toLowerCase())
+          );
+          if (pUserIdx >= 0) {
+            syncedPortalUsers[pUserIdx] = {
+              ...syncedPortalUsers[pUserIdx],
+              name: mergedPending.name || syncedPortalUsers[pUserIdx].name,
+              email: mergedPending.email || syncedPortalUsers[pUserIdx].email,
+              contactNumber: mergedPending.contactNumber !== undefined ? mergedPending.contactNumber : syncedPortalUsers[pUserIdx].contactNumber,
+              ...(mergedPending.profileUpdatedAt ? { profileUpdatedAt: mergedPending.profileUpdatedAt } : {})
+            };
+          }
         }
       } else {
         const meterNum = icIssued
@@ -3121,15 +3264,42 @@ app.post("/api/consumers/resolve-account", async (req, res) => {
             );
             if (pcIdx >= 0) {
               const ex = syncedConsumers[pcIdx];
+              const exValid = isValidatedConsumerForReader(ex);
+              const pcValid = isValidatedConsumerForReader(pc as MobileConsumerSync);
               const exProfTs = ex.profileUpdatedAt ? Date.parse(ex.profileUpdatedAt) || 0 : 0;
               const pcProfTs = pc.profileUpdatedAt ? Date.parse(pc.profileUpdatedAt) || 0 : 0;
-              const keepEx = exProfTs > pcProfTs;
+              const keepEx = exProfTs >= pcProfTs;
               const pSrc = keepEx ? ex : pc;
               const pFb = keepEx ? pc : ex;
               const maxPTs = Math.max(exProfTs, pcProfTs);
+
+              // Never allow a pending or stale peer snapshot to overwrite an already-issued/validated local consumer
+              const nextAcc = exValid ? ex.accountNumber : (pcValid ? pc.accountNumber : ex.accountNumber);
+              const nextMeter = exValid ? (ex.meterNumber || pc.meterNumber || "") : (pcValid ? (pc.meterNumber || ex.meterNumber || "") : (ex.meterNumber || pc.meterNumber || ""));
+              const exStatusTs = ex.statusUpdatedAt ? Date.parse(ex.statusUpdatedAt) || 0 : 0;
+              const pcStatusTs = pc.statusUpdatedAt ? Date.parse(pc.statusUpdatedAt) || 0 : 0;
+              let nextStatus = ex.status;
+              let nextStatusTs = ex.statusUpdatedAt;
+              let nextIsDisconnected = ex.isDisconnected;
+              if (!exValid && pcValid) {
+                nextStatus = pc.status || "active";
+                nextStatusTs = pc.statusUpdatedAt || new Date().toISOString();
+                nextIsDisconnected = pc.isDisconnected;
+              } else if (exValid && pcValid && pcStatusTs > exStatusTs) {
+                nextStatus = pc.status || ex.status;
+                nextStatusTs = pc.statusUpdatedAt;
+                nextIsDisconnected = pc.isDisconnected;
+              }
+
               syncedConsumers[pcIdx] = {
-                ...ex,
-                ...pc,
+                ...(exValid ? pc : ex),
+                ...(exValid ? ex : pc),
+                accountNumber: nextAcc,
+                meterNumber: nextMeter,
+                status: nextStatus,
+                statusUpdatedAt: nextStatusTs,
+                isDisconnected: nextIsDisconnected,
+                previousReading: Math.max(normalizeOdometerServer(ex.previousReading), normalizeOdometerServer(pc.previousReading)),
                 name: pSrc.name || pFb.name,
                 address: pSrc.address || pFb.address,
                 barangay: pSrc.barangay || pFb.barangay,
@@ -3142,7 +3312,8 @@ app.post("/api/consumers/resolve-account", async (req, res) => {
                 businessType: pSrc.businessType ?? pFb.businessType,
                 ...(maxPTs > 0 ? { profileUpdatedAt: new Date(maxPTs).toISOString() } : {}),
               };
-            } else {
+              reconcileConsumerDisconnectionStateServer(syncedConsumers[pcIdx]);
+            } else if (!isConsumerDeletedServer(pc)) {
               syncedConsumers.unshift(pc);
             }
             peerChanged = true;
@@ -3158,13 +3329,19 @@ app.post("/api/consumers/resolve-account", async (req, res) => {
               const ex = syncedPortalUsers[puIdx];
               const puTs = Number(pu.passwordUpdatedAt || 0);
               const exTs = Number(ex.passwordUpdatedAt || 0);
+              const exIssuedAcc = isIssuedAccountNumberServer(ex.linkedAccountNumber);
+              const puIssuedAcc = isIssuedAccountNumberServer(pu.linkedAccountNumber);
+              const exActive = String(ex.status || "").toLowerCase() === "active" || exIssuedAcc;
               syncedPortalUsers[puIdx] = {
                 ...ex,
                 ...pu,
+                id: ex.id || pu.id,
+                linkedAccountNumber: exIssuedAcc ? ex.linkedAccountNumber : (puIssuedAcc ? pu.linkedAccountNumber : ex.linkedAccountNumber),
+                status: exActive ? "active" : (pu.status || ex.status),
                 password: puTs >= exTs ? (pu.password || ex.password) : (ex.password || pu.password),
                 passwordUpdatedAt: Math.max(puTs, exTs) || undefined
               };
-            } else {
+            } else if (!isConsumerDeletedServer({ email: puEmail, linkedUserId: pu.id, accountNumber: pu.linkedAccountNumber })) {
               syncedPortalUsers.unshift(pu);
             }
             peerChanged = true;
@@ -3336,6 +3513,53 @@ app.post("/api/receipts/smart-scan", async (req, res) => {
 
     const netDue = Number(currentNetDue) || Number(grossBillAmount) || 0;
     const minPartial = Math.round((netDue * 0.50) * 100) / 100;
+    const cleanExpAcc = String(expectedAccountNumber || "").replace(/^#/, "").trim().toUpperCase();
+    const matchedExpConsumer = cleanExpAcc
+      ? syncedConsumers.find(c => String(c.accountNumber || "").replace(/^#/, "").trim().toUpperCase() === cleanExpAcc)
+      : undefined;
+    const matchedNormStatus = matchedExpConsumer
+      ? normalizeConsumerStatusServer(matchedExpConsumer.status, matchedExpConsumer.isDisconnected)
+      : "active";
+    let disconnectionRequiresFullPayment = Boolean(
+      matchedExpConsumer &&
+        (matchedNormStatus === "Disconnection Notice" ||
+          matchedNormStatus === "disconnected" ||
+          matchedNormStatus === "blocked")
+    );
+    let accountOutstandingTotalServer = 0;
+    if (cleanExpAcc) {
+      const accIssuedBills = Array.from(reconciledBillingRecords.values()).filter(
+        b => b && b.status !== "cancelled" && String(b.accountNumber || "").replace(/^#/, "").trim().toUpperCase() === cleanExpAcc && isIssuedBillServer(b)
+      );
+      if (accIssuedBills.length > 0) {
+        const incMap = computeAccountBillIncrementalMapServer(accIssuedBills, matchedExpConsumer?.consumerType || "Residential");
+        const overdueCycleKeys = new Set<string>();
+        let maxDaysOverdue = 0;
+        for (const b of accIssuedBills) {
+          const st = getCanonicalBillSettlementServer(b, matchedExpConsumer?.consumerType || "Residential");
+          const inc = b?.id !== undefined ? incMap.get(String(b.id)) : undefined;
+          const hasInc = inc ? inc.incrementalRemaining > 0.01 : st.hasOutstandingBalance;
+          if (!st.hasOutstandingBalance || !hasInc) continue;
+          if (st.isOverdue) {
+            if (st.qualifiesAsOverdueCycle) {
+              overdueCycleKeys.add(getNormalizedBillingPeriodKeyServer(b));
+            }
+            if (st.daysOverdue > maxDaysOverdue) maxDaysOverdue = st.daysOverdue;
+          }
+        }
+        const overdueCycles = overdueCycleKeys.size;
+        accountOutstandingTotalServer = computeAccountOutstandingBalanceServer(
+          accIssuedBills,
+          matchedExpConsumer?.consumerType || "Residential"
+        );
+        if (!disconnectionRequiresFullPayment && accountOutstandingTotalServer > 0.5 && (overdueCycles >= 2 || maxDaysOverdue >= 60)) {
+          disconnectionRequiresFullPayment = true;
+        }
+      }
+    }
+    const effectiveFullDue = disconnectionRequiresFullPayment
+      ? Math.max(netDue, accountOutstandingTotalServer)
+      : netDue;
 
     let ocrText = "";
     let extractedSerial: string | null = null;
@@ -3557,13 +3781,15 @@ Extract the following information and output strictly valid JSON:
     // Real detected values without guessing
     const finalAmountPaid = extractedAmountPaid !== null && extractedAmountPaid > 0 
       ? extractedAmountPaid 
-      : netDue;
-    const diff = Math.abs(finalAmountPaid - netDue);
-    const isFullSettlement = diff < 0.05 || finalAmountPaid >= netDue;
+      : effectiveFullDue;
+    const diff = Math.abs(finalAmountPaid - effectiveFullDue);
+    const isFullSettlement = diff < 0.05 || finalAmountPaid >= effectiveFullDue;
     const remainingBalance = isFullSettlement 
       ? 0 
-      : Math.max(0, Math.round((netDue - finalAmountPaid) * 100) / 100);
+      : Math.max(0, Math.round((effectiveFullDue - finalAmountPaid) * 100) / 100);
     const isLessThan50Percent = !isFullSettlement && finalAmountPaid < minPartial;
+
+    const isDisconnectionPartialViolation = disconnectionRequiresFullPayment && !isFullSettlement;
 
     const detectedData = {
       isValidReceipt: true,
@@ -3594,14 +3820,20 @@ Extract the following information and output strictly valid JSON:
       },
       settlementType: (isFullSettlement ? "full" : "partial") as "full" | "partial",
       isLessThan50Percent: isLessThan50Percent,
+      disconnectionRequiresFullPayment,
+      isDisconnectionPartialViolation,
       remainingBalance: remainingBalance,
-      notes: "Real Optical Verification: Accountable Form No. 51 / TWD Official Receipt verified with authentic serial number, seal, and payment ledger."
+      notes: isDisconnectionPartialViolation
+        ? "Official Receipt detected, but this account is under Disconnection Notice / Disconnection and requires full payment (100%) — partial payments are not accepted."
+        : "Real Optical Verification: Accountable Form No. 51 / TWD Official Receipt verified with authentic serial number, seal, and payment ledger."
     };
 
     return res.json({
-      success: true,
+      success: !isDisconnectionPartialViolation,
       isValidReceipt: true,
-      message: "Authentic Tagoloan Water District Official Receipt (Accountable Form No. 51) verified.",
+      message: isDisconnectionPartialViolation
+        ? `Disconnection Policy Enforcement: Account requires full payment (₱${effectiveFullDue.toFixed(2)}). Partial payment of ₱${finalAmountPaid.toFixed(2)} is not accepted under Disconnection Notice.`
+        : "Authentic Tagoloan Water District Official Receipt (Accountable Form No. 51) verified.",
       detected: detectedData
     });
   } catch (err: any) {
@@ -4366,23 +4598,32 @@ function sanitizeServerTariffConfig(config: any): any {
   const srcRes = config.residential && typeof config.residential === "object" ? config.residential : {};
   const srcComm = config.commercial && typeof config.commercial === "object" ? config.commercial : {};
 
-  const resT1 = healNum(srcRes.tier1_rate, 10.0);
-  const resT2 = healNum(srcRes.tier2_rate, resT1);
-  const resT3 = healNum(srcRes.tier3_rate, resT2);
-  const resT4 = healNum(srcRes.tier4_rate, resT3);
+  let resT1 = healNum(srcRes.tier1_rate, 10.0);
+  let resT2 = healNum(srcRes.tier2_rate, resT1);
+  let resT3 = healNum(srcRes.tier3_rate, resT2);
+  let resT4 = healNum(srcRes.tier4_rate, resT3);
   let resBase = healNum(srcRes.ratePerM3 ?? srcRes.baseMinCharge, 10.0);
-  if (resT1 > 0 && resT1 < 60 && resBase >= 100 && resBase > resT1 * 4) {
-    resBase = resT1;
+  if (resT1 >= 100) resT1 = 10.0;
+  if (resT2 >= 100) resT2 = resT1;
+  if (resT3 >= 100) resT3 = resT2;
+  if (resT4 >= 100) resT4 = resT3;
+  if (resBase >= 100) {
+    resBase = resT1 > 0 && resT1 < 100 ? resT1 : 10.0;
   }
 
-  const commT1 = healNum(srcComm.tier1_rate, 25.0);
-  const commT2 = healNum(srcComm.tier2_rate, commT1);
-  const commT3 = healNum(srcComm.tier3_rate, commT2);
-  const commT4 = healNum(srcComm.tier4_rate, commT3);
-  const commT5 = healNum(srcComm.tier5_rate, commT4);
+  let commT1 = healNum(srcComm.tier1_rate, 25.0);
+  let commT2 = healNum(srcComm.tier2_rate, commT1);
+  let commT3 = healNum(srcComm.tier3_rate, commT2);
+  let commT4 = healNum(srcComm.tier4_rate, commT3);
+  let commT5 = healNum(srcComm.tier5_rate, commT4);
   let commBase = healNum(srcComm.ratePerM3 ?? srcComm.baseMinCharge, 25.0);
-  if (commT1 > 0 && commT1 < 120 && commBase >= 200 && commBase > commT1 * 4) {
-    commBase = commT1;
+  if (commT1 >= 200) commT1 = 25.0;
+  if (commT2 >= 200) commT2 = commT1;
+  if (commT3 >= 200) commT3 = commT2;
+  if (commT4 >= 200) commT4 = commT3;
+  if (commT5 >= 200) commT5 = commT4;
+  if (commBase >= 200) {
+    commBase = commT1 > 0 && commT1 < 200 ? commT1 : 25.0;
   }
 
   return {
@@ -4532,20 +4773,32 @@ function getCanonicalBillSettlementServer(
   const cls = String(bill.classification || fallbackClassification || "Residential");
   const ver = Number(bill.appliedTariffVersion || 1);
   const rates = getEffectiveServerTariffRates(cls, ver);
-  const usage = Math.max(0, Number(bill.consumption || 0));
+  const odo = computeOdometerServer(
+    bill.previousReading,
+    bill.currentReading ?? bill.presentReading,
+    bill.consumption
+  );
+  const usage = odo.consumption;
+  // Official TWD Rule: 0 m³ consumption ALWAYS produces ₱0.00 water charge, ₱0.00 franchise tax, ₱0.00 penalty
   const basicCharge =
-    typeof bill.billAmount === "number" && bill.billAmount >= 0
-      ? Math.round(bill.billAmount * 100) / 100
-      : calculateWaterTariffServer(usage, cls, ver);
+    usage <= 0
+      ? 0
+      : typeof bill.billAmount === "number" && bill.billAmount >= 0
+        ? Math.round(bill.billAmount * 100) / 100
+        : calculateWaterTariffServer(usage, cls, ver);
   const franchiseTax =
-    typeof bill.franchiseTax === "number" && bill.franchiseTax >= 0
-      ? Math.round(bill.franchiseTax * 100) / 100
-      : Math.round(basicCharge * rates.franchiseTaxRate * 100) / 100;
+    basicCharge <= 0
+      ? 0
+      : typeof bill.franchiseTax === "number" && bill.franchiseTax >= 0
+        ? Math.round(bill.franchiseTax * 100) / 100
+        : Math.round(basicCharge * rates.franchiseTaxRate * 100) / 100;
   const arrears = Math.max(0, Math.round(Number(bill.arrears || 0) * 100) / 100);
   const canonicalTotal = Math.round((basicCharge + franchiseTax + arrears) * 100) / 100;
   const storedTotal = typeof bill.totalAmount === "number" ? Math.round(bill.totalAmount * 100) / 100 : 0;
   const grossTotal =
-    storedTotal > 0 && !(franchiseTax > 0 && Math.abs(storedTotal - basicCharge) < 0.015)
+    basicCharge > 0 &&
+    storedTotal > 0 &&
+    !(franchiseTax > 0 && Math.abs(storedTotal - basicCharge) < 0.015)
       ? storedTotal
       : canonicalTotal;
   const rawPaid = Math.max(0, Math.round(Number(bill.paidAmount || 0) * 100) / 100);
@@ -4578,8 +4831,57 @@ function getCanonicalBillSettlementServer(
     isOverdue,
     daysOverdue,
     qualifiesAsUnpaidCycle: Boolean(isIssued && isUnpaid && hasOutstandingBalance),
-    qualifiesAsOverdueCycle: Boolean(isOverdue && isUnpaid && hasOutstandingBalance),
+    qualifiesAsOverdueCycle: Boolean(isOverdue && hasOutstandingBalance),
   };
+}
+
+function normalizeConsumerStatusServer(
+  status?: string | null,
+  isDisconnected?: boolean
+): MobileConsumerSync["status"] {
+  const raw = String(status || "").trim().toLowerCase();
+  if (raw === "disconnected" || (isDisconnected === true && raw !== "active" && raw !== "blocked" && raw !== "archived")) {
+    return "disconnected";
+  }
+  if (raw === "disconnection notice" || raw === "disconnection_notice") {
+    return "Disconnection Notice";
+  }
+  if (raw === "blocked") return "blocked" as any;
+  if (raw === "archived") return "archived" as any;
+  if (raw === "inactive") return "inactive";
+  if (raw === "pending_approval") return "pending_approval";
+  if (raw === "pending_installation") return "pending_installation";
+  if (raw === "installation_not_scheduled") return "installation_not_scheduled";
+  if (raw === "pending") return "pending";
+  return "active";
+}
+
+function getNormalizedBillingPeriodKeyServer(reading: any): string {
+  if (!reading) return "";
+  const repaired = repairMismatchedBillingPeriodServer(reading.billingPeriod, reading.readingDate, reading.dueDate);
+  const candidate = String(repaired || reading.billingPeriod || "").trim();
+  if (candidate) {
+    const ymMatch = /^(\d{4})-(\d{1,2})$/.exec(candidate);
+    if (ymMatch) {
+      return `${ymMatch[1]}-${ymMatch[2].padStart(2, "0")}`;
+    }
+    const monthYearParsed = Date.parse(`${candidate} 1`);
+    if (!Number.isNaN(monthYearParsed)) {
+      const d = new Date(monthYearParsed);
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+    }
+  }
+  const parsedDue = parseCalendarDateServer(reading.dueDate);
+  if (parsedDue) {
+    return `${parsedDue.getFullYear()}-${String(parsedDue.getMonth() + 1).padStart(2, "0")}`;
+  }
+  const parsedRead = parseCalendarDateServer(reading.readingDate || reading.billingIssuedAt);
+  if (parsedRead) {
+    const cycleDue = new Date(parsedRead.getTime());
+    cycleDue.setDate(cycleDue.getDate() + 15);
+    return `${cycleDue.getFullYear()}-${String(cycleDue.getMonth() + 1).padStart(2, "0")}`;
+  }
+  return String(reading.id || "unknown");
 }
 
 function computeAccountBillIncrementalMapServer(
@@ -4593,15 +4895,22 @@ function computeAccountBillIncrementalMapServer(
   if (validBills.length === 0) return result;
   const chronological = [...validBills].sort((a, b) => {
     const diff =
-      new Date(a.readingDate || a.billingIssuedAt || 0).getTime() -
-      new Date(b.readingDate || b.billingIssuedAt || 0).getTime();
+      new Date(a.readingDate || a.billingIssuedAt || a.createdAt || 0).getTime() -
+      new Date(b.readingDate || b.billingIssuedAt || b.createdAt || 0).getTime();
     if (diff !== 0) return diff;
+    const issuedDiff =
+      new Date(a.billingIssuedAt || a.submittedAt || a.createdAt || 0).getTime() -
+      new Date(b.billingIssuedAt || b.submittedAt || b.createdAt || 0).getTime();
+    if (issuedDiff !== 0) return issuedDiff;
+    const arrDiff = (Number(a.arrears) || 0) - (Number(b.arrears) || 0);
+    if (arrDiff !== 0) return arrDiff;
     return String(a.id || "").localeCompare(String(b.id || ""));
   });
 
   const items = chronological.map((bill, idx) => {
     const st = getCanonicalBillSettlementServer(bill, bill.classification || fallbackClassification);
     const cycleBase = Math.round((st.basicCharge + st.franchiseTax) * 100) / 100;
+    const rawRecordedPaid = Math.max(0, Math.round((Number(bill.paidAmount) || 0) * 100) / 100);
     return {
       id: String(bill.id || idx),
       st,
@@ -4609,7 +4918,7 @@ function computeAccountBillIncrementalMapServer(
       rawArrears: st.arrears,
       ownGross: 0,
       remaining: 0,
-      paidRaw: st.isCleared ? Math.max(st.paidAmount, st.grossTotal) : st.paidAmount,
+      rawRecordedPaid,
     };
   });
 
@@ -4622,24 +4931,29 @@ function computeAccountBillIncrementalMapServer(
     cumulativeOwnGross = Math.round((cumulativeOwnGross + it.ownGross) * 100) / 100;
   }
 
-  let overflowPool = 0;
   for (let i = 0; i < items.length; i++) {
     const it = items[i];
-    if (it.paidRaw >= it.ownGross) {
+    let overflow = 0;
+    if (it.st.isCleared) {
       it.remaining = 0;
-      overflowPool = Math.round((overflowPool + Math.max(0, it.paidRaw - it.ownGross)) * 100) / 100;
+      if (it.rawRecordedPaid > it.ownGross + 0.009) {
+        overflow = Math.round((it.rawRecordedPaid - it.ownGross) * 100) / 100;
+      }
+    } else if (it.rawRecordedPaid >= it.ownGross) {
+      it.remaining = 0;
+      overflow = Math.round((it.rawRecordedPaid - it.ownGross) * 100) / 100;
     } else {
-      it.remaining = Math.max(0, Math.round((it.ownGross - it.paidRaw) * 100) / 100);
+      it.remaining = Math.max(0, Math.round((it.ownGross - it.rawRecordedPaid) * 100) / 100);
     }
-  }
 
-  if (overflowPool > 0.009) {
-    for (let i = 0; i < items.length && overflowPool > 0.009; i++) {
-      const it = items[i];
-      if (it.remaining <= 0) continue;
-      const absorb = Math.min(it.remaining, overflowPool);
-      it.remaining = Math.max(0, Math.round((it.remaining - absorb) * 100) / 100);
-      overflowPool = Math.max(0, Math.round((overflowPool - absorb) * 100) / 100);
+    if (overflow > 0.009) {
+      for (let j = 0; j < i && overflow > 0.009; j++) {
+        const prior = items[j];
+        if (prior.remaining <= 0) continue;
+        const absorb = Math.min(prior.remaining, overflow);
+        prior.remaining = Math.max(0, Math.round((prior.remaining - absorb) * 100) / 100);
+        overflow = Math.max(0, Math.round((overflow - absorb) * 100) / 100);
+      }
     }
   }
 
@@ -4683,37 +4997,61 @@ function normalizeBillingRecordToOfficialBaselineServer(r: any): any {
       isDisconnectionNoticeIssued: false,
     };
   }
+  const odoNorm = computeOdometerServer(
+    r.previousReading,
+    r.currentReading ?? r.presentReading,
+    r.consumption
+  );
   const paidAmt = Math.max(0, Math.round(Number(r.paidAmount || 0) * 100) / 100);
   const repairedPeriod = repairMismatchedBillingPeriodServer(r.billingPeriod, r.readingDate, r.dueDate);
-  const isLockedBill = Boolean(
-    r.tariffBaselineSchema === "twd_per_m3_v2" ||
-    r.paymentStatus === "paid" ||
-    r.paymentStatus === "partial" ||
-    paidAmt > 0 ||
-    ((r.isBillingIssued || r.billingIssuedAt || r.invoiceNumber) &&
-      typeof r.billAmount === "number" &&
-      r.billAmount >= 0)
+  const isCorrupt240Unpaid = Boolean(
+    odoNorm.consumption > 0 &&
+    typeof r.billAmount === "number" &&
+    r.billAmount >= 240 &&
+    Math.abs(r.billAmount - odoNorm.consumption * 240) < 0.05 &&
+    !hasAuthenticPaymentProofServer(r) &&
+    r.paymentStatus !== "paid" &&
+    r.paymentStatus !== "partial"
   );
+  const isLockedBill =
+    !isCorrupt240Unpaid &&
+    Boolean(
+      r.tariffBaselineSchema === "twd_per_m3_v2" ||
+      r.paymentStatus === "paid" ||
+      r.paymentStatus === "partial" ||
+      paidAmt > 0 ||
+      ((r.isBillingIssued || r.billingIssuedAt || r.invoiceNumber) &&
+        typeof r.billAmount === "number" &&
+        r.billAmount >= 0)
+    );
   if (isLockedBill) {
     const basicLocked =
-      typeof r.billAmount === "number" && r.billAmount >= 0
-        ? Math.round(r.billAmount * 100) / 100
-        : Math.max(0, Number(r.totalAmount || 0));
+      odoNorm.consumption <= 0
+        ? 0
+        : typeof r.billAmount === "number" && r.billAmount >= 0
+          ? Math.round(r.billAmount * 100) / 100
+          : Math.max(0, Number(r.totalAmount || 0));
     const fTaxLocked =
-      typeof r.franchiseTax === "number" && r.franchiseTax >= 0
-        ? Math.round(r.franchiseTax * 100) / 100
-        : Math.round(basicLocked * 0.02 * 100) / 100;
+      basicLocked <= 0
+        ? 0
+        : typeof r.franchiseTax === "number" && r.franchiseTax >= 0
+          ? Math.round(r.franchiseTax * 100) / 100
+          : Math.round(basicLocked * 0.02 * 100) / 100;
     const arrLocked = Math.max(0, Math.round(Number(r.arrears || 0) * 100) / 100);
     const canonicalTotal = Math.round((basicLocked + fTaxLocked + arrLocked) * 100) / 100;
     const storedTotal = typeof r.totalAmount === "number" ? Math.round(r.totalAmount * 100) / 100 : 0;
     const healedTotal =
-      storedTotal > 0 && !(fTaxLocked > 0 && Math.abs(storedTotal - basicLocked) < 0.009)
+      basicLocked > 0 &&
+      storedTotal > 0 &&
+      !(fTaxLocked > 0 && Math.abs(storedTotal - basicLocked) < 0.009)
         ? storedTotal
         : canonicalTotal;
     const lPenLocked =
-      typeof r.penaltyAmount === "number" && r.penaltyAmount >= 0
-        ? Math.round(r.penaltyAmount * 100) / 100
-        : Math.round(basicLocked * 0.10 * 100) / 100;
+      basicLocked <= 0
+        ? 0
+        : typeof r.penaltyAmount === "number" && r.penaltyAmount >= 0
+          ? Math.round(r.penaltyAmount * 100) / 100
+          : Math.round(basicLocked * 0.10 * 100) / 100;
     const afterDueLocked = Math.round((healedTotal + lPenLocked) * 100) / 100;
     const isZeroBalance = healedTotal <= 0.01;
     const isCleared = r.paymentStatus === "paid" || isZeroBalance || healedTotal - paidAmt <= 0.01;
@@ -4725,6 +5063,10 @@ function normalizeBillingRecordToOfficialBaselineServer(r: any): any {
     return {
       ...r,
       ...(repairedPeriod ? { billingPeriod: repairedPeriod } : {}),
+      previousReading: odoNorm.previousReading,
+      presentReading: odoNorm.currentReading,
+      currentReading: odoNorm.currentReading,
+      consumption: odoNorm.consumption,
       billAmount: basicLocked,
       franchiseTax: fTaxLocked,
       arrears: arrLocked,
@@ -4750,10 +5092,10 @@ function normalizeBillingRecordToOfficialBaselineServer(r: any): any {
   const cls = String(r.classification || "Residential");
   const ver = Number(r.appliedTariffVersion || 1);
   const rates = getEffectiveServerTariffRates(cls, ver);
-  const usage = Math.max(0, Number(r.consumption || 0));
-  const basic = calculateWaterTariffServer(usage, cls, ver);
-  const fTax = Math.round(basic * rates.franchiseTaxRate * 100) / 100;
-  const lPen = Math.round(basic * rates.latePaymentSurchargeRate * 100) / 100;
+  const usage = odoNorm.consumption;
+  const basic = usage <= 0 ? 0 : calculateWaterTariffServer(usage, cls, ver);
+  const fTax = basic <= 0 ? 0 : Math.round(basic * rates.franchiseTaxRate * 100) / 100;
+  const lPen = basic <= 0 ? 0 : Math.round(basic * rates.latePaymentSurchargeRate * 100) / 100;
   const arr = Math.max(0, Number(r.arrears || 0));
   const totalDue = Math.round((basic + fTax + arr) * 100) / 100;
   const afterDue = Math.round((totalDue + lPen) * 100) / 100;
@@ -4769,6 +5111,10 @@ function normalizeBillingRecordToOfficialBaselineServer(r: any): any {
   return {
     ...r,
     ...(repairedPeriod ? { billingPeriod: repairedPeriod } : {}),
+    previousReading: odoNorm.previousReading,
+    presentReading: odoNorm.currentReading,
+    currentReading: odoNorm.currentReading,
+    consumption: odoNorm.consumption,
     billAmount: basic,
     franchiseTax: fTax,
     penaltyAmount: lPen,
@@ -4883,18 +5229,24 @@ function compareTuplesDescServer<T extends Array<number | string>>(a: T, b: T): 
 
 function loadBillingsSyncStore() {
   try {
-    const sourceFile = !IS_CLOUD_RUN && fs.existsSync(BILLINGS_SYNC_FILE)
-      ? BILLINGS_SYNC_FILE
-      : fs.existsSync(TMP_BILLINGS_SYNC_FILE)
-        ? TMP_BILLINGS_SYNC_FILE
-        : fs.existsSync(BILLINGS_SYNC_FILE)
-          ? BILLINGS_SYNC_FILE
-          : null;
-    if (sourceFile) {
-      const raw = fs.readFileSync(sourceFile, "utf8");
-      const parsed = JSON.parse(raw);
-      let migrated = false;
-      if (Array.isArray(parsed)) {
+    const candidates: Array<{ file: string; mtimeMs: number }> = [];
+    for (const f of [BILLINGS_SYNC_FILE, TMP_BILLINGS_SYNC_FILE]) {
+      if (fs.existsSync(f)) {
+        try {
+          const st = fs.statSync(f);
+          candidates.push({ file: f, mtimeMs: st.mtimeMs });
+        } catch {}
+      }
+    }
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    let loadedPrimary = false;
+    let migrated = false;
+
+    for (const cand of candidates) {
+      try {
+        const raw = fs.readFileSync(cand.file, "utf8");
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed) || (parsed.length === 0 && candidates.length > 1)) continue;
         parsed.forEach((r) => {
           if (r && r.id) {
             let candidate = r;
@@ -4918,10 +5270,18 @@ function loadBillingsSyncStore() {
             reconciledBillingRecords.set(r.id, norm);
           }
         });
+        loadedPrimary = true;
+        if (cand.file !== BILLINGS_SYNC_FILE && !IS_CLOUD_RUN) {
+          migrated = true;
+        }
+        break;
+      } catch {
+        // Try next candidate
       }
-      if (migrated) {
-        saveBillingsSyncStore();
-      }
+    }
+
+    if (loadedPrimary && migrated) {
+      saveBillingsSyncStore();
     }
   } catch {
     // Ignore corrupt cache
@@ -4933,9 +5293,8 @@ function saveBillingsSyncStore() {
   if (!IS_CLOUD_RUN) {
     try {
       fs.writeFileSync(BILLINGS_SYNC_FILE, serialized, "utf8");
-      return;
     } catch {
-      // Fall through to tmpdir
+      // Ignore workspace write errors
     }
   }
   try {
@@ -5064,19 +5423,29 @@ function mergeBillingRecordServer(prev: any, incoming: any): any {
   const payPrimary = compareTuplesDescServer(scorePay(prev), scorePay(incoming)) >= 0 ? prev : incoming;
   const paySecondary = payPrimary === prev ? incoming : prev;
 
+  const rawCurr = billedSrc.currentReading ?? billedSrc.presentReading ?? altSrc.currentReading ?? altSrc.presentReading ?? 0;
+  const candPrev = billedSrc.previousReading ?? altSrc.previousReading ?? 0;
+  const odoMerged = computeOdometerServer(candPrev, rawCurr, billedSrc.consumption ?? altSrc.consumption);
+
   const effBillAmt =
-    typeof billedSrc.billAmount === "number" && !Number.isNaN(billedSrc.billAmount) && billedSrc.billAmount >= 0
-      ? Math.round(billedSrc.billAmount * 100) / 100
-      : Math.round(Number(altSrc.billAmount || 0) * 100) / 100;
+    odoMerged.consumption <= 0
+      ? 0
+      : typeof billedSrc.billAmount === "number" && !Number.isNaN(billedSrc.billAmount) && billedSrc.billAmount >= 0
+        ? Math.round(billedSrc.billAmount * 100) / 100
+        : Math.round(Number(altSrc.billAmount || 0) * 100) / 100;
   const effFranchiseTax =
-    typeof (billedSrc.franchiseTax ?? altSrc.franchiseTax) === "number"
-      ? Math.round(Number(billedSrc.franchiseTax ?? altSrc.franchiseTax) * 100) / 100
-      : Math.round(effBillAmt * 0.02 * 100) / 100;
+    effBillAmt <= 0
+      ? 0
+      : typeof (billedSrc.franchiseTax ?? altSrc.franchiseTax) === "number"
+        ? Math.round(Number(billedSrc.franchiseTax ?? altSrc.franchiseTax) * 100) / 100
+        : Math.round(effBillAmt * 0.02 * 100) / 100;
   const effArrears = Math.max(0, Math.round(Number(billedSrc.arrears ?? altSrc.arrears ?? 0) * 100) / 100);
   const canonicalGross = Math.round((effBillAmt + effFranchiseTax + effArrears) * 100) / 100;
   const candidateTotal = Number(billedSrc.totalAmount ?? altSrc.totalAmount ?? 0);
   const effTotalAmt =
-    candidateTotal > 0 && !(effFranchiseTax > 0 && Math.abs(candidateTotal - effBillAmt) < 0.009)
+    effBillAmt > 0 &&
+    candidateTotal > 0 &&
+    !(effFranchiseTax > 0 && Math.abs(candidateTotal - effBillAmt) < 0.009)
       ? Math.round(candidateTotal * 100) / 100
       : canonicalGross;
   const isZeroMerged = effTotalAmt <= 0.01;
@@ -5097,9 +5466,6 @@ function mergeBillingRecordServer(prev: any, incoming: any): any {
   const effectivePaid = isPaid ? (isZeroMerged ? verifiedPaidMax : Math.max(effTotalAmt, verifiedPaidMax)) : verifiedPaidMax;
   const isPartial = !isPaid && (effectivePaid > 0 || prev.paymentStatus === "partial" || incoming.paymentStatus === "partial");
 
-  const rawCurr = billedSrc.currentReading ?? billedSrc.presentReading ?? altSrc.currentReading ?? altSrc.presentReading ?? 0;
-  const candPrev = billedSrc.previousReading ?? altSrc.previousReading ?? 0;
-  const odoMerged = computeOdometerServer(candPrev, rawCurr, billedSrc.consumption ?? altSrc.consumption);
   const mergedReadingDate = billedSrc.readingDate || altSrc.readingDate;
   const mergedDueDate = billedSrc.dueDate || altSrc.dueDate;
   const mergedBillingPeriod =
@@ -5126,8 +5492,8 @@ function mergeBillingRecordServer(prev: any, incoming: any): any {
     totalAmount: effTotalAmt,
     franchiseTax: effFranchiseTax,
     arrears: effArrears,
-    penaltyAmount: billedSrc.penaltyAmount ?? altSrc.penaltyAmount,
-    amountAfterDueDate: billedSrc.amountAfterDueDate ?? altSrc.amountAfterDueDate,
+    penaltyAmount: effBillAmt <= 0 ? 0 : (billedSrc.penaltyAmount ?? altSrc.penaltyAmount),
+    amountAfterDueDate: effBillAmt <= 0 ? effTotalAmt : (billedSrc.amountAfterDueDate ?? altSrc.amountAfterDueDate),
     appliedTariffVersion: Math.max(Number(prev.appliedTariffVersion || 1), Number(incoming.appliedTariffVersion || 1)),
     status:
       prev.status === "cancelled" || incoming.status === "cancelled"
@@ -5176,29 +5542,117 @@ app.post("/api/billings/reconcile", (req, res) => {
   const affectedAccounts = new Set<string>();
   let storeChanged = false;
 
+  // Stage incoming merges per-record before committing so we can enforce Disconnection Policy:
+  // Accounts under Disconnection Notice / Disconnected / Blocked do NOT accept partial payments.
+  const stagedMerges: Array<{ id: string; prev: any; merged: any; accUpper: string }> = [];
+  const accountsWithPaymentTransition = new Set<string>();
+
   for (const r of incoming) {
     if (!r || !r.id || isReadingDeletedServer(r.id)) continue;
     const prev = reconciledBillingRecords.get(r.id);
     const merged = mergeBillingRecordServer(prev, r);
+    const accUpper = String(merged.accountNumber || "").replace(/^#/, "").trim().toUpperCase();
+    stagedMerges.push({ id: String(r.id), prev, merged, accUpper });
+
+    const prevPaidAmt = Number(prev?.paidAmount || 0);
+    const nextPaidAmt = Number(merged.paidAmount || 0);
+    const isPaymentAttempt =
+      merged.status !== "cancelled" &&
+      (merged.paymentStatus === "partial" ||
+        nextPaidAmt > prevPaidAmt + 0.01 ||
+        (prev?.paymentStatus !== "paid" && merged.paymentStatus === "paid"));
+    if (accUpper && isPaymentAttempt) {
+      accountsWithPaymentTransition.add(accUpper);
+    }
+  }
+
+  // Validate disconnection full-payment policy against pre-commit state vs post-commit balance
+  if (accountsWithPaymentTransition.size > 0) {
+    const allPreBills = Array.from(reconciledBillingRecords.values());
+    const stagedMap = new Map<string, any>();
+    stagedMerges.forEach(s => stagedMap.set(s.id, s.merged));
+
+    for (const accUpper of accountsWithPaymentTransition) {
+      const targetConsumer = syncedConsumers.find(
+        c => String(c.accountNumber || "").replace(/^#/, "").trim().toUpperCase() === accUpper
+      );
+      const normConsumerStatus = targetConsumer
+        ? normalizeConsumerStatusServer(targetConsumer.status, targetConsumer.isDisconnected)
+        : "active";
+      const preBills = allPreBills.filter(
+        b => b && b.status !== "cancelled" && String(b.accountNumber || "").replace(/^#/, "").trim().toUpperCase() === accUpper && isIssuedBillServer(b)
+      );
+      const preInc = computeAccountBillIncrementalMapServer(preBills, targetConsumer?.consumerType || "Residential");
+      const preOverdueKeys = new Set<string>();
+      let preMaxDays = 0;
+      for (const b of preBills) {
+        const st = getCanonicalBillSettlementServer(b, targetConsumer?.consumerType || "Residential");
+        const inc = b?.id !== undefined ? preInc.get(String(b.id)) : undefined;
+        if (!st.hasOutstandingBalance || (inc && inc.incrementalRemaining <= 0.01)) continue;
+        if (st.isOverdue) {
+          if (st.qualifiesAsOverdueCycle) preOverdueKeys.add(getNormalizedBillingPeriodKeyServer(b));
+          if (st.daysOverdue > preMaxDays) preMaxDays = st.daysOverdue;
+        }
+      }
+      const preBalance = computeAccountOutstandingBalanceServer(preBills, targetConsumer?.consumerType || "Residential");
+      const isAccLocked =
+        normConsumerStatus === "Disconnection Notice" ||
+        normConsumerStatus === "disconnected" ||
+        normConsumerStatus === "blocked" ||
+        (preBalance > 0.5 && preOverdueKeys.size > 0 && (preOverdueKeys.size >= 2 || preMaxDays >= 60));
+
+      if (!isAccLocked) continue;
+
+      // Compute post-commit balance across all issued bills for this account
+      const postMap = new Map<string, any>();
+      preBills.forEach(b => postMap.set(String(b.id), b));
+      stagedMerges.forEach(s => {
+        if (s.accUpper === accUpper && s.merged.status !== "cancelled" && isIssuedBillServer(s.merged)) {
+          postMap.set(s.id, s.merged);
+        }
+      });
+      const postBills = Array.from(postMap.values());
+      const postBalance = computeAccountOutstandingBalanceServer(postBills, targetConsumer?.consumerType || "Residential");
+      const hasPartialInBatch = stagedMerges.some(s => s.accUpper === accUpper && s.merged.paymentStatus === "partial");
+
+      if (postBalance > 0.5 || hasPartialInBatch) {
+        return res.status(400).json({
+          success: false,
+          code: "DISCONNECTION_PARTIAL_PAYMENT_REJECTED",
+          accountNumber: accUpper,
+          requiredFullBalance: preBalance,
+          remainingAfterAttempt: postBalance,
+          message: `Disconnection Policy Enforcement: Account #${accUpper} is under ${normConsumerStatus} status and does NOT accept partial payments. Full payment of ₱${preBalance.toFixed(2)} is required.`
+        });
+      }
+    }
+  }
+
+  for (const { id, prev, merged, accUpper } of stagedMerges) {
     if (!prev || JSON.stringify(prev) !== JSON.stringify(merged)) {
-      reconciledBillingRecords.set(r.id, merged);
+      reconciledBillingRecords.set(id, merged);
       storeChanged = true;
     }
 
-    const cleanAcc = String(merged.accountNumber || "").replace(/^#/, "").trim().toUpperCase();
-    if (cleanAcc) {
-      affectedAccounts.add(cleanAcc);
+    if (accUpper) {
+      affectedAccounts.add(accUpper);
     }
 
-    // Roll forward mobile queue status & consumer baseline whenever a reading is verified or billed
+    // Roll forward mobile queue status, edited dials & consumer baseline whenever a reading is verified or billed
     if (merged.status === "verified" || merged.isBillingIssued) {
       const mobItem = pendingMobileReadings.find(m => m.id === merged.id);
-      if (mobItem && mobItem.status !== "approved") {
-        mobItem.status = "approved";
+      if (mobItem) {
+        if (mobItem.status !== "approved") mobItem.status = "approved";
+        mobItem.previousReading = normalizeOdometerServer(merged.previousReading ?? mobItem.previousReading);
+        mobItem.presentReading = normalizeOdometerServer(merged.presentReading ?? merged.currentReading ?? mobItem.presentReading);
+        mobItem.currentReading = normalizeOdometerServer(merged.currentReading ?? merged.presentReading ?? mobItem.currentReading);
+        mobItem.consumption = Math.max(0, Number(merged.consumption ?? mobItem.consumption ?? 0));
+        if (merged.billingPeriod) mobItem.billingPeriod = merged.billingPeriod;
+        if (merged.notes !== undefined) mobItem.notes = merged.notes;
       }
-      if (cleanAcc) {
+      if (accUpper) {
         const targetConsumer = syncedConsumers.find(
-          c => String(c.accountNumber || "").replace(/^#/, "").trim().toUpperCase() === cleanAcc
+          c => String(c.accountNumber || "").replace(/^#/, "").trim().toUpperCase() === accUpper
         );
         if (
           targetConsumer &&
@@ -6075,9 +6529,8 @@ function savePortalSyncStore(): void {
         fs.mkdirSync(PORTAL_SYNC_DIR, { recursive: true });
       }
       fs.writeFileSync(PORTAL_SYNC_FILE, serialized, "utf8");
-      return;
     } catch {
-      // Fall back to os.tmpdir() when workspace root is read-only
+      // Ignore workspace write errors
     }
   }
 
@@ -6386,15 +6839,22 @@ function inferServerNotificationType(n: Record<string, any> | null | undefined):
 
 function loadPortalSyncStore(): void {
   try {
-    const syncSource = fs.existsSync(TMP_PORTAL_SYNC_FILE)
-      ? TMP_PORTAL_SYNC_FILE
-      : fs.existsSync(PORTAL_SYNC_FILE)
-        ? PORTAL_SYNC_FILE
-        : null;
-    if (!syncSource) return;
-    const raw = fs.readFileSync(syncSource, "utf8");
-    const parsed = JSON.parse(raw);
-    let cleanedStore = false;
+    const storeCandidates: Array<{ file: string; scoreMs: number; parsed: any }> = [];
+    for (const f of [TMP_PORTAL_SYNC_FILE, PORTAL_SYNC_FILE]) {
+      if (!fs.existsSync(f)) continue;
+      try {
+        const st = fs.statSync(f);
+        const raw = fs.readFileSync(f, "utf8");
+        const p = JSON.parse(raw);
+        const updatedMs = p?.updatedAt ? Date.parse(String(p.updatedAt)) || 0 : 0;
+        storeCandidates.push({ file: f, scoreMs: Math.max(updatedMs, st.mtimeMs), parsed: p });
+      } catch {}
+    }
+    storeCandidates.sort((a, b) => b.scoreMs - a.scoreMs);
+    if (storeCandidates.length === 0) return;
+    const chosen = storeCandidates[0];
+    const parsed = chosen.parsed;
+    let cleanedStore = chosen.file !== PORTAL_SYNC_FILE && !IS_CLOUD_RUN;
 
     if (Array.isArray(parsed?.users)) {
       parsed.users.forEach((pu: PortalSyncUser) => {
@@ -6542,20 +7002,44 @@ function loadPortalSyncStore(): void {
         const pcEmail = (pc.email || "").trim().toLowerCase();
         const pcAcc = (pc.accountNumber || "").trim().toUpperCase();
         const pcUid = (pc.linkedUserId || "").trim();
+        const normStatus = normalizeConsumerStatusServer(pc.status, pc.isDisconnected);
+        const normalizedPc: MobileConsumerSync =
+          normStatus !== pc.status ? { ...pc, status: normStatus } : pc;
+        if (normStatus !== pc.status) cleanedStore = true;
         const idx = syncedConsumers.findIndex(sc =>
           (isIssuedAccountNumberServer(pcAcc) && sc.accountNumber && sc.accountNumber.toUpperCase() === pcAcc) ||
           (pcEmail && sc.email && sc.email.toLowerCase() === pcEmail) ||
           (pcUid && sc.linkedUserId && sc.linkedUserId === pcUid)
         );
         if (idx >= 0) {
-          if (isValidatedConsumerForReader(pc) || !isValidatedConsumerForReader(syncedConsumers[idx])) {
-            syncedConsumers[idx] = { ...syncedConsumers[idx], ...pc };
+          if (isValidatedConsumerForReader(normalizedPc) || !isValidatedConsumerForReader(syncedConsumers[idx])) {
+            syncedConsumers[idx] = { ...syncedConsumers[idx], ...normalizedPc };
           }
         } else {
-          syncedConsumers.unshift(pc);
+          syncedConsumers.unshift(normalizedPc);
         }
       });
     }
+
+    // Deduplicate colliding synthetic consumer IDs (e.g. legacy shared WDT-ACC-xxxxx IDs across distinct accounts)
+    const seenConsumerIds = new Set<string>();
+    syncedConsumers.forEach((sc, idx) => {
+      const normStatus = normalizeConsumerStatusServer(sc.status, sc.isDisconnected);
+      if (normStatus !== sc.status) {
+        sc.status = normStatus;
+        cleanedStore = true;
+      }
+      if (sc.id) {
+        const cleanId = String(sc.id).trim();
+        if (seenConsumerIds.has(cleanId)) {
+          const cleanAcc = String(sc.accountNumber || "").replace(/^#/, "").trim();
+          sc.id = cleanAcc ? `consumer-${cleanAcc}` : `consumer-${Date.now()}-${idx}`;
+          cleanedStore = true;
+        } else {
+          seenConsumerIds.add(cleanId);
+        }
+      }
+    });
 
     reconcileAllServerConsumersAndUsers();
     let healedNoticeOnBoot = false;
@@ -7493,20 +7977,34 @@ function reconcileConsumerDisconnectionStateServer(
   preFilteredAccountBills?: any[],
   options?: { ledgerConfirmed?: boolean }
 ): { changed: boolean; daysOverdue: number; unpaidCycles: number; totalOverdueAmount: number; transition?: "updated_to_disconnection" | "restored_to_active" } {
+  if (!consumer) {
+    return { changed: false, daysOverdue: 0, unpaidCycles: 0, totalOverdueAmount: 0 };
+  }
+
+  let changed = false;
+  const normalizedStatus = normalizeConsumerStatusServer(consumer.status, consumer.isDisconnected);
+  if (normalizedStatus !== consumer.status) {
+    consumer.status = normalizedStatus;
+    changed = true;
+  }
+  if (normalizedStatus === "disconnected" && !consumer.isDisconnected) {
+    consumer.isDisconnected = true;
+    changed = true;
+  }
+
   if (
-    !consumer ||
     !consumer.accountNumber ||
     consumer.accountNumber.toUpperCase().startsWith("PENDING") ||
-    consumer.status === "pending_approval" ||
-    consumer.status === "pending_installation" ||
-    consumer.status === "installation_not_scheduled" ||
-    consumer.status === "pending" ||
-    consumer.status === "inactive" ||
-    consumer.status === "disconnected" ||
-    (consumer.status as string) === "archived" ||
-    (consumer.status as string) === "blocked"
+    normalizedStatus === "pending_approval" ||
+    normalizedStatus === "pending_installation" ||
+    normalizedStatus === "installation_not_scheduled" ||
+    normalizedStatus === "pending" ||
+    normalizedStatus === "inactive" ||
+    normalizedStatus === "disconnected" ||
+    normalizedStatus === ("archived" as any) ||
+    normalizedStatus === ("blocked" as any)
   ) {
-    return { changed: false, daysOverdue: 0, unpaidCycles: 0, totalOverdueAmount: 0 };
+    return { changed, daysOverdue: 0, unpaidCycles: 0, totalOverdueAmount: 0 };
   }
 
   const accUpper = String(consumer.accountNumber).replace(/^#/, "").trim().toUpperCase();
@@ -7514,7 +8012,7 @@ function reconcileConsumerDisconnectionStateServer(
   const hasAnyStoredRecordForAcc = allServerBills.some(
     (b) => b && String(b.accountNumber || "").replace(/^#/, "").trim().toUpperCase() === accUpper
   );
-  const ledgerIsConfirmed = Boolean(options?.ledgerConfirmed || hasAnyStoredRecordForAcc);
+  const ledgerIsConfirmed = Boolean(options?.ledgerConfirmed || hasAnyStoredRecordForAcc || allServerBills.length >= 20);
   const sourceBills = preFilteredAccountBills || allServerBills;
   const accountIssuedBills = sourceBills.filter((b) => {
     if (
@@ -7540,15 +8038,13 @@ function reconcileConsumerDisconnectionStateServer(
   });
 
   const now = Date.now();
-  let changed = false;
 
   // Canonical settlement across every issued bill (exclude 0 m³ carried-arrears-only echo rows via incremental map)
   const incMap = computeAccountBillIncrementalMapServer(accountIssuedBills, consumer.consumerType || "Residential");
   const unpaidBills: any[] = [];
   const overdueBills: any[] = [];
   let maxDaysOverdue = 0;
-  let overdueCycles = 0;
-  let hasPartialPayment = false;
+  const overdueCycleKeys = new Set<string>();
 
   for (const b of accountIssuedBills) {
     const st = getCanonicalBillSettlementServer(b, consumer.consumerType || "Residential", now);
@@ -7561,13 +8057,10 @@ function reconcileConsumerDisconnectionStateServer(
       continue;
     }
     unpaidBills.push(b);
-    if (st.isPartial) {
-      hasPartialPayment = true;
-    }
     if (st.isOverdue) {
       overdueBills.push(b);
       if (st.qualifiesAsOverdueCycle) {
-        overdueCycles += 1;
+        overdueCycleKeys.add(getNormalizedBillingPeriodKeyServer(b));
       }
       if (st.daysOverdue > maxDaysOverdue) {
         maxDaysOverdue = st.daysOverdue;
@@ -7575,34 +8068,34 @@ function reconcileConsumerDisconnectionStateServer(
     }
   }
 
+  const overdueCycles = overdueCycleKeys.size;
   const totalOverdueAmount =
     accountIssuedBills.length > 0
       ? computeAccountOutstandingBalanceServer(accountIssuedBills, consumer.consumerType || "Residential")
-      : Math.max(0, Number(consumer.outstandingBalance || 0));
+      : ledgerIsConfirmed
+        ? 0
+        : Math.max(0, Number(consumer.outstandingBalance || 0));
 
-  if (accountIssuedBills.length > 0 && Math.abs(Number(consumer.outstandingBalance || 0) - totalOverdueAmount) > 0.009) {
+  if ((accountIssuedBills.length > 0 || ledgerIsConfirmed) && Math.abs(Number(consumer.outstandingBalance || 0) - totalOverdueAmount) > 0.009) {
     consumer.outstandingBalance = totalOverdueAmount;
     changed = true;
   }
 
   const isExtensionActive = isConsumerExtensionActiveServer(consumer, now);
 
-  // Never flag zero-balance, partial-paid, or within-grace-period accounts as Disconnection Notice!
+  // Strict Disconnection Policy: Partial payments NEVER halt or clear Disconnection Notice — full payment is required.
   let isExceeded = false;
-  if (accountIssuedBills.length > 0) {
+  if (accountIssuedBills.length > 0 || ledgerIsConfirmed) {
     isExceeded =
       totalOverdueAmount > 0.5 &&
-      !hasPartialPayment &&
       overdueBills.length > 0 &&
       (overdueCycles >= 2 || maxDaysOverdue >= 60);
   } else {
     const recordedBal = Number(consumer.outstandingBalance || 0);
-    isExceeded = recordedBal > 0.5 && ((consumer.status as string) === "Disconnection Notice" || (consumer.status as string) === "disconnection_notice");
+    isExceeded = recordedBal > 0.5 && normalizedStatus === "Disconnection Notice";
   }
 
-  const isCurrentlyNotice =
-    (consumer.status as string) === "Disconnection Notice" ||
-    (consumer.status as string) === "disconnection_notice";
+  const isCurrentlyNotice = normalizedStatus === "Disconnection Notice";
 
   if (isExceeded) {
     if (!isExtensionActive && !isCurrentlyNotice) {
@@ -7627,7 +8120,7 @@ function reconcileConsumerDisconnectionStateServer(
     }
     return { changed, daysOverdue: maxDaysOverdue, unpaidCycles: overdueCycles, totalOverdueAmount };
   } else {
-    // Only restore an existing Disconnection Notice if full bill ledger is hydrated and genuinely settled / partial
+    // Only restore an existing Disconnection Notice if full bill ledger is hydrated and genuinely settled in full
     const expectedUnpaidCycles = Number(consumer.unpaidCyclesCount || 0);
     const missingFullBillLedger =
       !ledgerIsConfirmed &&
@@ -7648,7 +8141,7 @@ function reconcileConsumerDisconnectionStateServer(
         }
       });
     }
-    // Balance is zero/settled, partial payment halted notice, or fewer than 2 overdue cycles
+    // Balance is settled in full or fewer than 2 overdue distinct billing months
     if (isCurrentlyNotice && (accountIssuedBills.length > 0 || ledgerIsConfirmed || hasKnownZeroBalance)) {
       consumer.status = "active";
       consumer.statusUpdatedAt = new Date().toISOString();
@@ -7710,7 +8203,9 @@ function runServerGracePeriodScan(): ServerGracePeriodScanResult {
     }
   }
 
-  const disconnectionNoticeTotal = syncedConsumers.filter(c => c.status === "Disconnection Notice").length;
+  const disconnectionNoticeTotal = syncedConsumers.filter(
+    c => normalizeConsumerStatusServer(c.status, c.isDisconnected) === "Disconnection Notice"
+  ).length;
 
   serverLastScanResult = {
     timestamp: new Date().toISOString(),
@@ -8018,13 +8513,31 @@ app.delete("/api/meters/:meterNumber", (req, res) => {
 
 // ============================================================================
 // 11. BIDIRECTIONAL LIVE BRIDGE TO SYSTEM SITE & MOBILE FIELD TERMINAL
-// Connects Central Node <-> https://twd-6pqd.onrender.com <-> https://meterreader.onrender.com
+// Connects Central Node <-> https://twd-8135.onrender.com <-> https://meterreader.onrender.com
 // ============================================================================
-const SYSTEM_SITE_URL = (
+const CANONICAL_SYSTEM_SITE_HOST = "twd-8135.onrender.com";
+const CANONICAL_SYSTEM_SITE_URL = `https://${CANONICAL_SYSTEM_SITE_HOST}`;
+const CANONICAL_MOBILE_TERMINAL_HOST = "meterreader.onrender.com";
+const CANONICAL_MOBILE_TERMINAL_URL = `https://${CANONICAL_MOBILE_TERMINAL_HOST}`;
+
+const rawSystemSiteEnvUrl = (
   process.env.SYSTEM_SITE_URL ||
   process.env.VITE_SYSTEM_SITE_URL ||
-  "https://twd-6pqd.onrender.com"
+  ""
 ).replace(/\/+$/, "");
+
+const SYSTEM_SITE_URL = (() => {
+  if (!rawSystemSiteEnvUrl) return CANONICAL_SYSTEM_SITE_URL;
+  try {
+    const parsedHost = new URL(rawSystemSiteEnvUrl).host.toLowerCase();
+    if (parsedHost.endsWith(".onrender.com") && parsedHost !== CANONICAL_SYSTEM_SITE_HOST) {
+      return CANONICAL_SYSTEM_SITE_URL;
+    }
+    return rawSystemSiteEnvUrl;
+  } catch {
+    return CANONICAL_SYSTEM_SITE_URL;
+  }
+})();
 
 const SYSTEM_SITE_WS_URL =
   SYSTEM_SITE_URL.replace(/^http:/i, "ws:").replace(/^https:/i, "wss:") + "/ws";
@@ -8033,7 +8546,7 @@ const SYSTEM_SITE_HOST = (() => {
   try {
     return new URL(SYSTEM_SITE_URL).host.toLowerCase();
   } catch {
-    return "twd-6pqd.onrender.com";
+    return CANONICAL_SYSTEM_SITE_HOST;
   }
 })();
 
@@ -8063,10 +8576,18 @@ const rawMobileEnvUrl = (
   ""
 ).replace(/\/+$/, "");
 
-const MOBILE_TERMINAL_URL =
-  rawMobileEnvUrl && !rawMobileEnvUrl.toLowerCase().includes(SYSTEM_SITE_HOST)
-    ? rawMobileEnvUrl
-    : "https://meterreader.onrender.com";
+const MOBILE_TERMINAL_URL = (() => {
+  if (!rawMobileEnvUrl) return CANONICAL_MOBILE_TERMINAL_URL;
+  try {
+    const parsedHost = new URL(rawMobileEnvUrl).host.toLowerCase();
+    if (parsedHost === SYSTEM_SITE_HOST || (parsedHost.endsWith(".onrender.com") && parsedHost !== CANONICAL_MOBILE_TERMINAL_HOST)) {
+      return CANONICAL_MOBILE_TERMINAL_URL;
+    }
+    return rawMobileEnvUrl;
+  } catch {
+    return CANONICAL_MOBILE_TERMINAL_URL;
+  }
+})();
 
 const MOBILE_TERMINAL_WS_URL =
   MOBILE_TERMINAL_URL.replace(/^http:/i, "ws:").replace(/^https:/i, "wss:") + "/ws";
@@ -8824,16 +9345,17 @@ async function syncWithSystemSitePeer(forceAll = false): Promise<void> {
   let storeChanged = false;
   let billingsChanged = false;
 
-  // 1. Pull official billings from https://twd-6pqd.onrender.com/api/billings so consumer odometer baselines stay current
+  // 1. Pull official billings from https://twd-8135.onrender.com/api/billings so consumer odometer baselines stay current
   try {
     const bResp = await fetchSystemSite("/api/billings", { method: "GET" });
-    if (bResp.ok) {
+    const bCt = String(bResp.headers.get("content-type") || "").toLowerCase();
+    if (bResp.ok && bCt.includes("application/json")) {
       const bData = await bResp.json();
       const bList: any[] = Array.isArray(bData?.readings) ? bData.readings : [];
       for (const br of bList) {
-        if (!br || !br.id) continue;
+        if (!br || !br.id || isReadingDeletedServer(br.id)) continue;
         const prev = reconciledBillingRecords.get(br.id);
-        // Never accept unverified phantom `paid` state from older peer deployments lacking authentic payment proof
+        // Never accept unverified phantom `paid` state or corrupt ₱240/m³ bills from older peer deployments
         let sanitizedBr = br;
         if (
           br.paymentStatus === "paid" &&
@@ -8874,14 +9396,15 @@ async function syncWithSystemSitePeer(forceAll = false): Promise<void> {
     saveBillingsSyncStore();
   }
 
-  // 2. Pull live consumers (including newly validated accounts like BRG-03-2114) from https://twd-6pqd.onrender.com
+  // 2. Pull live consumers (including newly validated accounts like BRG-03-2114) from https://twd-8135.onrender.com
   try {
     const cResp = await fetchSystemSite("/api/consumers?includePending=true", { method: "GET" });
-    if (cResp.ok) {
+    const cCt = String(cResp.headers.get("content-type") || "").toLowerCase();
+    if (cResp.ok && cCt.includes("application/json")) {
       const cData = await cResp.json();
       const remoteConsumers: any[] = Array.isArray(cData?.consumers) ? cData.consumers : [];
       for (const rc of remoteConsumers) {
-        if (!rc || (!rc.accountNumber && !rc.email && !rc.name)) continue;
+        if (!rc || (!rc.accountNumber && !rc.email && !rc.name) || isConsumerDeletedServer(rc)) continue;
         const rcAcc = String(rc.accountNumber || "").trim().toUpperCase();
         const rcEmail = String(rc.email || "").trim().toLowerCase();
         const rcUid = String(rc.linkedUserId || "").trim();
@@ -8896,6 +9419,10 @@ async function syncWithSystemSitePeer(forceAll = false): Promise<void> {
         });
 
         const incomingValid = isValidatedConsumerForReader(rc as MobileConsumerSync);
+        const rcNormStatus = normalizeConsumerStatusServer(
+          rc.status || (incomingValid ? "active" : "pending_approval"),
+          rc.isDisconnected
+        );
         if (idx === -1) {
           const mapped: MobileConsumerSync = {
             accountNumber: rc.accountNumber || "",
@@ -8908,7 +9435,8 @@ async function syncWithSystemSitePeer(forceAll = false): Promise<void> {
             previousReading: normalizeOdometerServer(rc.previousReading ?? 0),
             lastReadingDate: rc.lastReadingDate || new Date().toISOString().split("T")[0],
             consumerType: rc.consumerType === "Commercial" ? "Commercial" : "Residential",
-            status: rc.status || (incomingValid ? "active" : "pending_approval"),
+            status: rcNormStatus,
+            isDisconnected: rcNormStatus === "disconnected" ? true : rc.isDisconnected,
             contactNumber: rc.contactNumber || "",
             email: rc.email || "",
             rfidTag: rc.rfidTag || "",
@@ -8933,7 +9461,8 @@ async function syncWithSystemSitePeer(forceAll = false): Promise<void> {
               ...existing,
               accountNumber: rc.accountNumber,
               meterNumber: rc.meterNumber || rc.meterSerial || existing.meterNumber,
-              status: rc.status || "active",
+              status: rcNormStatus,
+              isDisconnected: rcNormStatus === "disconnected" ? true : existing.isDisconnected,
               barangay: rc.barangay || existing.barangay,
               sitioZone: rc.sitioZone || existing.sitioZone,
               previousReading: normalizeOdometerServer(rc.previousReading ?? existing.previousReading),
@@ -8968,16 +9497,23 @@ async function syncWithSystemSitePeer(forceAll = false): Promise<void> {
           }
         }
       }
+      if (billingsChanged || storeChanged) {
+        syncedConsumers.forEach((sc) => {
+          if (reconcileConsumerDisconnectionStateServer(sc).changed) {
+            storeChanged = true;
+          }
+        });
+      }
     }
   } catch {
     // Non-fatal
   }
 
-  // 3. Push active Mobile Field Readers -> https://twd-6pqd.onrender.com/api/readers/register
+  // 3. Push active Mobile Field Readers -> https://twd-8135.onrender.com/api/readers/register
   try {
     let remoteReaderIds = new Set<string>();
     const rCheck = await fetchSystemSite("/api/readers", { method: "GET" });
-    if (rCheck.ok) {
+    if (rCheck.ok && (rCheck.headers.get("content-type") || "").toLowerCase().includes("application/json")) {
       const rData = await rCheck.json();
       const rList: any[] = Array.isArray(rData?.readers) ? rData.readers : (rData?.staff || []);
       remoteReaderIds = new Set(
@@ -9034,15 +9570,15 @@ async function syncWithSystemSitePeer(forceAll = false): Promise<void> {
     // Non-fatal
   }
 
-  // 4. Sync Pending & Approved Readings <-> https://twd-6pqd.onrender.com/api/readings
+  // 4. Sync Pending & Approved Readings <-> https://twd-8135.onrender.com/api/readings
   try {
     let systemReadingMap = new Map<string, any>();
     const rdCheck = await fetchSystemSite("/api/readings", { method: "GET" });
-    if (rdCheck.ok) {
+    if (rdCheck.ok && (rdCheck.headers.get("content-type") || "").toLowerCase().includes("application/json")) {
       const rdData = await rdCheck.json();
       const rdList: any[] = Array.isArray(rdData?.readings) ? rdData.readings : [];
       for (const item of rdList) {
-        if (item?.id) {
+        if (item?.id && !isReadingDeletedServer(String(item.id))) {
           systemReadingMap.set(String(item.id), item);
           if (item.status === "approved") {
             const localItem = pendingMobileReadings.find(r => r.id === item.id);
@@ -9095,16 +9631,21 @@ async function syncWithSystemSitePeer(forceAll = false): Promise<void> {
     // Non-fatal
   }
 
-  // 5. Bidirectional Sync of Water Meter Installation Requests <-> https://twd-6pqd.onrender.com/api/installations
+  // 5. Bidirectional Sync of Water Meter Installation Requests <-> https://twd-8135.onrender.com/api/installations
   try {
     const instResp = await fetchSystemSite("/api/installations", { method: "GET" });
-    if (instResp.ok) {
+    if (instResp.ok && (instResp.headers.get("content-type") || "").toLowerCase().includes("application/json")) {
       const instData = await instResp.json();
       const remoteInstList: any[] = Array.isArray(instData?.installations) ? instData.installations : [];
       const remoteById = new Map<string, any>();
 
       for (const ri of remoteInstList) {
         if (!ri || !ri.id) continue;
+        if (isConsumerDeletedServer({
+          accountNumber: ri.assignedAccountNumber || ri.issuedAccountNumber || ri.accountNumber,
+          email: ri.consumerEmail,
+          linkedUserId: ri.linkedUserId || ri.userId || ri.consumerId
+        })) continue;
         remoteById.set(String(ri.id), ri);
         const localIdx = inMemoryInstallations.findIndex(
           (li) => li.id === ri.id || (ri.applicationNumber && li.applicationNumber === ri.applicationNumber)
@@ -9787,7 +10328,7 @@ async function hydrateServerStateFromFirestore(): Promise<void> {
 
           const fsUpdatedMs = fc.statusUpdatedAt ? new Date(fc.statusUpdatedAt).getTime() : 0;
           const localUpdatedMs = existing.statusUpdatedAt ? new Date(existing.statusUpdatedAt).getTime() : 0;
-          const fsNormStatus = fc.status === "disconnection_notice" ? "Disconnection Notice" : fc.status;
+          const fsNormStatus = normalizeConsumerStatusServer(fc.status, fc.isDisconnected);
           const shouldRejectActiveOverNotice =
             fsNormStatus === "active" &&
             existing.status === "Disconnection Notice" &&
@@ -9799,8 +10340,13 @@ async function hydrateServerStateFromFirestore(): Promise<void> {
             (fsUpdatedMs > localUpdatedMs ||
               (fsNormStatus === "Disconnection Notice" && existing.status === "active" && localUpdatedMs === 0));
 
-          if (shouldTakeFsStatus && fsNormStatus !== existing.status) {
+          if (shouldTakeFsStatus && (fsNormStatus !== existing.status || Boolean(fc.isDisconnected) !== Boolean(existing.isDisconnected))) {
             next.status = fsNormStatus as MobileConsumerSync["status"];
+            if (fsNormStatus === "disconnected") {
+              next.isDisconnected = true;
+            } else if (fsNormStatus === "active" || fsNormStatus === "pending_installation" || fsNormStatus === "Disconnection Notice") {
+              next.isDisconnected = Boolean(fc.isDisconnected && fsNormStatus !== "active");
+            }
             if (fc.statusUpdatedAt) next.statusUpdatedAt = String(fc.statusUpdatedAt);
             if (fc.disconnectionNoticeDate) next.disconnectionNoticeDate = String(fc.disconnectionNoticeDate);
             if (fc.disconnectionCutoffDate) next.disconnectionCutoffDate = String(fc.disconnectionCutoffDate);
@@ -10120,20 +10666,20 @@ function tryMathAndTariffCalculation(text: string, lang: "ceb" | "tl" | "en"): s
 
 💰 **₱${half.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}**
 
-💡 *Subay sa TWD 50% Partial Payment Rule, kung mao kini imong mabayran sa Cashier, maprotektahan ang imong linya sa tubig gikan sa pagkaputol samtang ang nahibiling 50% madala isip Arrears sa sunod nga billing.*`;
+💡 *Subay sa TWD Policy, ang 50% partial payment alang ra sa aktibong regular nga account nga walay Disconnection Notice. Kung naa nay Disconnection Notice o Disconnected ang linya, kinahanglan ang 100% full payment sa Cashier.*`;
       }
       if (lang === "tl") {
         return `Ang **50% (o kalahati)** ng **₱${num.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}** ay:
 
 💰 **₱${half.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}**
 
-💡 *Alinsunod sa TWD 50% Partial Payment Rule, kapag ito ang inyong ibinayad sa Cashier, ligtas ang inyong koneksyon sa disconnection notice habang ang natitirang 50% ay madadala bilang Arrears sa susunod na buwan.*`;
+💡 *Alinsunod sa TWD Policy, ang 50% partial payment ay para lamang sa mga aktibong regular na account na walang Disconnection Notice. Kapag may Disconnection Notice o Disconnected na, hindi tumatanggap ng partial at kailangan ang 100% full payment.*`;
       }
       return `**50% (one-half)** of **₱${num.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}** is:
 
 💰 **₱${half.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}**
 
-💡 *Under the TWD 50% Partial Payment Policy, paying this minimum amount at the Cashier secures your service against disconnection while carrying the remainder forward into next month's Arrears.*`;
+💡 *Under TWD Policy, the 50% partial payment option applies only to active regular accounts without a Disconnection Notice. Accounts under Disconnection Notice or Disconnection require 100% full payment — partial payments are not accepted.*`;
     }
   }
 
@@ -10470,25 +11016,24 @@ Subay sa atong talaan sa Tagoloan Water District:
 - **Kasamtangang Bayranan (Total Balance):** ₱${bal.toFixed(2)}
 *(Kini naglakip sa imong konsumo karong bulana ug bisan unsang daang 'Arrears' nga gidala gikan sa miaging billing).*
         
-💡 **Pahinumdom:** Madawat sa atong Cashier ang **50% minimum partial payment** aron malikayan ang disconnection notice!`;
+💡 **Pahinumdom:** Para sa regular nga account, madawat ang 50% partial payment; apan kung naa nay **Disconnection Notice** o **Disconnected** na, **dili mudawat og partial payment** ug kinahanglan ang **100% full payment**.`;
       }
 
       // Partial Payment Rule
       if (lower.includes("50%") || lower.includes("partial") || lower.includes("tunga") || lower.includes("bahin") || lower.includes("bayad")) {
         return `Maayong adlaw! Ako si **Baymax 1.0**.
         
-Bahin sa **50% Partial Payment Rule** sa Tagoloan Water District:
-1. Pwede kang mobayad og labing menos **50% sa imong total balance** diretso sa TWD Cashier.
-2. Ang nahibilin nga kantidad awtomatikong dal-on isip **'Arrears'** sa sunod nga billing cycle nga walay doble nga paningil.
-3. Ang pagbayad sa 50% makapugong sa pag-isyu og **Disconnection Cutting Notice**.`;
+Bahin sa **Partial Payment Policy** sa Tagoloan Water District:
+1. Para sa aktibong regular nga account (walay Disconnection Notice), pwede kang mobayad og labing menos **50% sa imong bill**.
+2. **Patakaran sa Disconnection:** Kung ang account adunay **Disconnection Notice** o **Disconnected** na, **DILI mudawat og partial payment** — kinahanglan bayran ang **100% full balance** sa Cashier aron mapabilin o maibalik ang koneksyon.`;
       }
 
       // Disconnection & Grace Period
       if (lower.includes("disconnection") || lower.includes("maputol") || lower.includes("putol") || lower.includes("grace period")) {
-        return `Hello! Ako si **Baymax 1.0**. Ayaw kabalaka, ania ang patakaran sa Tagoloan Water District bahin sa disconnection:
+        return `Hello! Ako si **Baymax 1.0**. Ania ang opisyal nga patakaran sa Tagoloan Water District bahin sa disconnection:
         
-- **3 ka Sunod-sunod nga Bulan:** Ang mga account nga adunay 3 ka bulan nga wala mabayri makadawat og opisyal nga **Notice of Disconnection**.
-- **3 ka Adlaw nga Grace Period:** Gihatagan kamo og 3 ka adlaw aron makig-alayon sa TWD Commercial Division o makabayad og labing menos 50% sa balanse aron dili maputol ang linya sa tubig.`;
+- **2+ ka Bulan nga Wala Mabayri (60+ Adlaw Overdue):** Ang mga account makadawat og opisyal nga **Disconnection Notice**.
+- **Kinahanglan nga Full Payment (No Partial Payments):** Kung ang account naa na sa **Disconnection Notice** o **Disconnected**, **dili modawat og partial payment** — kinahanglan bayran sa **tibuok (100% full balance)** sa Cashier.`;
       }
 
       // Leaks / Low Pressure
@@ -10725,25 +11270,24 @@ Ayon sa opisyal na talaan ng Tagoloan Water District:
 - **Kasalukuyang Babayaran (Total Balance):** ₱${bal.toFixed(2)}
 *(Kasama na rito ang inyong konsumo ngayong buwan at ang mga dating 'Arrears' mula sa mga nakaraang hindi pa bayad na buwan).*
         
-💡 **Paalala:** Tumatanggap ang ating Cashier ng **50% minimum partial payment** upang maiwasan ang disconnection notice!`;
+💡 **Paalala:** Para sa regular na account, tumatanggap ng 50% partial payment; ngunit kapag may **Disconnection Notice** o **Disconnected** na, **hindi tumatanggap ng partial payment** at kailangan ang **100% full payment**.`;
       }
 
       // Partial Payment Rule
       if (lower.includes("50%") || lower.includes("partial") || lower.includes("kalahati") || lower.includes("hulog") || lower.includes("bayad")) {
         return `Magandang araw po! Ako si **Baymax 1.0**.
         
-Tungkol po sa **50% Minimum Partial Payment Rule** ng Tagoloan Water District:
-1. Maaari po kayong magbayad ng kahit **50% lamang ng inyong total balance** sa Cashier.
-2. Ang natitirang balanse ay ligtas na madadala bilang **'Arrears'** sa susunod na billing nang walang dobleng singil.
-3. Ang pagbabayad ng 50% ay agad na magpoprotekta sa inyong linya laban sa **Disconnection Cutting Notice**.`;
+Tungkol po sa **Partial Payment Policy** ng Tagoloan Water District:
+1. Para sa aktibong regular na account na walang Disconnection Notice, maaari pong magbayad ng kahit **50% lamang** sa Cashier.
+2. **Patakaran sa Disconnection:** Kapag may **Disconnection Notice** o **Disconnected** na ang account, **HINDI po tumatanggap ng partial payment** — kailangang bayaran ang **buong balance (100% full payment)** sa Cashier.`;
       }
 
       // Disconnection Policy
       if (lower.includes("putol") || lower.includes("disconnection") || lower.includes("grace period")) {
-        return `Magandang araw po! Ako si **Baymax 1.0**. Narito po ang patakaran ng Tagoloan Water District:
+        return `Magandang araw po! Ako si **Baymax 1.0**. Narito po ang opisyal na patakaran ng Tagoloan Water District:
         
-- **3 Buwang Hindi Nakakabayad:** Ang mga account na may 3 magkakasunod na buwang overdue ay bibigyan ng opisyal na **Disconnection Notice**.
-- **3 Araw na Grace Period:** Mayroon po kayong 3 araw upang magbayad ng kahit 50% sa cashier o makipag-ugnayan sa TWD Commercial Division upang hindi maputulan ng serbisyo.`;
+- **2+ Buwang Overdue (60+ Araw):** Ang account ay bibigyan ng opisyal na **Disconnection Notice**.
+- **Buong Bayad Lang (Walang Partial Payment):** Kapag nasa **Disconnection Notice** o **Disconnected** ang account, **hindi na tumatanggap ng partial payment** — kailangan pong bayaran nang **buo (100% full settlement)**.`;
       }
 
       // Intelligent Contextual Fallback for Tagalog ("Knows to interact")
@@ -10951,7 +11495,7 @@ Here are the immediate steps:
 - **Current Total Balance:** ₱${bal.toFixed(2)}
 *(Includes your current month's usage plus previous unpaid balances carried forward as 'Arrears').*
       
-💡 **Important:** You can pay as little as **50% of your total balance** at the TWD Cashier to avoid disconnection notices!`;
+💡 **Important:** Active regular accounts may pay at least 50% partial; however, accounts under **Disconnection Notice** or **Disconnection** **do not accept partial payments** and must be settled in **100% full**.`;
     }
 
     // Intelligent Contextual Fallback for English ("Knows to interact")
@@ -10960,7 +11504,7 @@ Here are the immediate steps:
 Regarding your inquiry about **"${topic}"**:
 As your AI Consumer Companion, I truly enjoy conversing with you. Whether you would like to explore casual topics, health and hydration, or your water utility services in ${brgy}, I am here and listening attentively.
 
-What are your thoughts on this? Or would you like to review your **Water Bill (₱${bal.toFixed(2)})**, learn about the **50% partial payment rule**, or submit a **service concern**? I am eager to help!`;
+What are your thoughts on this? Or would you like to review your **Water Bill (₱${bal.toFixed(2)})**, learn about our **billing & disconnection full-payment rules**, or submit a **service concern**? I am eager to help!`;
 
   } else {
     // ==========================================
@@ -11178,11 +11722,11 @@ Tagoloan Water District (TWD) Consumer Rules & Knowledge Base:
 1. Billing & Arrears:
    - Monthly bills are based on actual field meter readings.
    - Total Balance = Current Consumption + Arrears (unpaid remaining balance from previous cycles) + 2% Local Franchise Tax + 10% Late Surcharge (only if payment is past the due date).
-   - Strict 50% Minimum Partial Payment Rule: Consumers can pay as little as 50% of their total balance at the TWD cashier to avoid receiving a disconnection cutting notice.
-   - Remaining balance is automatically carried forward to the next billing cycle as 'Arrears' without double charging or data loss.
+   - 50% Minimum Partial Payment applies ONLY to active non-disconnection accounts; accounts under Disconnection Notice or Disconnection do NOT accept partial payments and MUST be paid in full (100%).
+   - Remaining balance on regular non-disconnection partial payments carries forward to the next billing cycle as 'Arrears' without double charging or data loss.
 2. Disconnection Policy:
-   - Accounts with 3 consecutive months of unpaid billing cycles are issued an official "Disconnection Notice".
-   - The notice gives a 3-day grace period to settle at least 50% of the overdue balance or arrange a settlement at the TWD Commercial Division.
+   - Accounts exceeding 2 unpaid overdue billing cycles (or 60+ days overdue) are issued an official "Disconnection Notice" (3+ cycles / 90+ days = Final Disconnection Notice).
+   - Strict Disconnection Settlement Rule: Disconnection Notice and Disconnected accounts DO NOT accept partial payments; full 100% settlement is required at the TWD Cashier (or Consumer must request an approved Extension of Days before cutoff).
 3. Official Receipt Verification:
    - Legitimate payments receive an official Republic of the Philippines Accountable Form No. 51 (Official Receipt) bearing the national seal, OR serial number, and Cashier signature.
    - Consumers can upload receipt photos in the portal. The system uses strict AI validation to verify the BIR/Form 51 seal, OR serial number, and amount paid without public exposure.
@@ -11211,7 +11755,7 @@ CRITICAL Multilingual Capabilities:
 Tagoloan Water District (TWD) Admin Operations Knowledge Base:
 1. Billing & Arrears Engine:
    - Auto-billing calculation carries forward previous unpaid balances as 'Arrears' into new statements while preserving legacy unpaid records to prevent duplicate billing or ledger discrepancy.
-   - Enforces 50% partial payment rule, calculates 10% penalty after due date, 2% national franchise tax.
+   - Enforces 50% partial payment rule on active regular accounts ONLY; Disconnection Notice & Disconnected accounts require 100% full settlement (partial payments are rejected), calculates 10% penalty after due date, 2% national franchise tax.
 2. Disconnection & Grace Period Scanner:
    - Automatically scans and flags accounts with 3 consecutive overdue unpaid billing cycles.
    - Dispatches Disconnection Cutting Notices with strict 3-day grace period timers.

@@ -34,6 +34,8 @@ import {
   getCanonicalBillSettlement,
   computeAccountOutstandingBalance,
   evaluateCanonicalAccountDelinquency,
+  isAccountDisconnectionPartialLocked,
+  normalizeConsumerStatus,
   OFFICIAL_TARIFF_BASELINE_SCHEMA,
   computeDefaultDueDate,
   allocatePaymentOldestFirst,
@@ -82,6 +84,8 @@ export interface SmartScanResult {
   };
   settlementType: 'full' | 'partial';
   isLessThan50Percent: boolean;
+  disconnectionRequiresFullPayment?: boolean;
+  isDisconnectionPartialViolation?: boolean;
   remainingBalance: number;
   notes: string;
 }
@@ -153,12 +157,21 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
       ? activeSettlement.remainingBalance
       : Math.max(0, Math.round((grossCost - alreadyPaid) * 100) / 100);
 
-  // Strict 50% minimum rule
+  const delinquencySummary = evaluateCanonicalAccountDelinquency(
+    safeAllReadings,
+    consumerRecord,
+    consumerRecord.consumerType
+  );
+  const isDisconnectionLocked = isAccountDisconnectionPartialLocked(consumerRecord, delinquencySummary);
+  const accountFullBalance = Math.round(Math.max(currentNetDue, delinquencySummary.outstandingBalance) * 100) / 100;
+  const fullRequiredAmount = isDisconnectionLocked ? accountFullBalance : currentNetDue;
+
+  // Strict 50% minimum rule (applies only to non-disconnection accounts)
   const minPartialAmount = Math.round((currentNetDue * 0.50) * 100) / 100;
 
   // Form states
   const [settlementType, setSettlementType] = useState<'full' | 'partial'>('full');
-  const [paymentAmount, setPaymentAmount] = useState<string>(currentNetDue.toFixed(2));
+  const [paymentAmount, setPaymentAmount] = useState<string>(fullRequiredAmount.toFixed(2));
   const [orNumber, setOrNumber] = useState<string>('');
   const [paymentDate, setPaymentDate] = useState<string>(new Date().toISOString().split('T')[0]);
   const [cashierCounter, setCashierCounter] = useState<string>('TWD Main Office - Counter 1');
@@ -183,14 +196,15 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
       const settlement = getCanonicalBillSettlement(activeReading, consumerRecord.consumerType);
       const inc = incMap.get(String(activeReading.id));
       const remBal = inc ? inc.incrementalRemaining : settlement.remainingBalance;
+      const targetAmt = isDisconnectionLocked ? Math.max(remBal, accountFullBalance) : remBal;
       setSettlementType('full');
-      setPaymentAmount(remBal.toFixed(2));
+      setPaymentAmount(targetAmt.toFixed(2));
       setOrNumber(`OR-${new Date().getFullYear()}-${Math.floor(100000 + Math.random() * 900000)}`);
       setReceiptPhotoUrl(activeReading.paymentReceiptUrl || null);
       setSmartScanResult(null);
       setValidationError(null);
     }
-  }, [activeReading?.id, isOpen]);
+  }, [activeReading?.id, isOpen, isDisconnectionLocked, accountFullBalance]);
 
   if (!isOpen) return null;
 
@@ -216,7 +230,7 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
           expectedAccountNumber: consumerRecord.accountNumber,
           expectedName: consumerRecord.name,
           grossBillAmount: grossCost,
-          currentNetDue: currentNetDue
+          currentNetDue: fullRequiredAmount
         })
       });
 
@@ -227,8 +241,19 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
         const json = await response.json();
         if (json.success && json.detected && json.isValidReceipt !== false) {
           const detected: SmartScanResult = { ...json.detected, isValidReceipt: true };
+          const scannedAmt = Number(detected.amountPaid || 0);
+          const violatesDisconnectionFull =
+            isDisconnectionLocked &&
+            (Boolean(detected.isDisconnectionPartialViolation) || scannedAmt + 0.01 < fullRequiredAmount);
+
           setSmartScanResult(detected);
-          setValidationError(null);
+          if (violatesDisconnectionFull) {
+            setValidationError(
+              `Disconnection Policy Enforcement: Accounts under Disconnection Notice or Disconnected status do NOT accept partial payments. Your receipt shows ₱${scannedAmt.toFixed(2)}, but full settlement of ₱${fullRequiredAmount.toFixed(2)} is required.`
+            );
+          } else {
+            setValidationError(null);
+          }
           // Auto-populate form from real OCR extracted fields
           if (detected.serialNumber || detected.orNumber) {
             setOrNumber(detected.serialNumber || detected.orNumber);
@@ -238,7 +263,7 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
           
           if (detected.amountPaid) {
             setPaymentAmount(detected.amountPaid.toFixed(2));
-            setSettlementType(detected.settlementType || 'full');
+            setSettlementType(isDisconnectionLocked ? 'full' : (detected.settlementType || 'full'));
           }
         } else {
           // Explicit failure to verify authentic official receipt - NO GUESSING
@@ -373,8 +398,16 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
       return;
     }
 
-    // Strict 50% partial rule validation
-    if (settlementType === 'partial' && numericPayment < minPartialAmount) {
+    // Strict Disconnection Full-Payment Policy (zero partial payments allowed)
+    if (isDisconnectionLocked) {
+      if (settlementType === 'partial' || numericPayment + 0.01 < fullRequiredAmount) {
+        setValidationError(
+          `Disconnection Policy Enforcement: Partial payments are NOT accepted for accounts under Disconnection Notice or Disconnection. Full payment of ₱${fullRequiredAmount.toFixed(2)} is required.`
+        );
+        return;
+      }
+    } else if (settlementType === 'partial' && numericPayment < minPartialAmount) {
+      // Strict 50% partial rule validation for regular accounts
       setValidationError(
         `Strict Tagoloan Water District Policy: Partial payments must be at least 50% (₱${minPartialAmount.toFixed(2)}) of the outstanding balance. Payments below 50% are not accepted.`
       );
@@ -422,7 +455,7 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
             receiptUploadDate: nowIso,
             receiptStatus: 'verified' as const,
             receiptNotes: receiptNotes || `Validated via Smart Photo Scanner at ${cashierCounter}`,
-            isDisconnectionNoticeIssued: false,
+            isDisconnectionNoticeIssued: settlement.isCleared ? false : r.isDisconnectionNoticeIssued,
             penaltyAmount: settlement.isCleared ? 0 : r.penaltyAmount,
           };
         }
@@ -448,17 +481,19 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
       const updatedConsumers = mockDb.getConsumers().map(c => {
         if (String(c.accountNumber || '').replace(/^#/, '').trim().toUpperCase() === cleanConsumerAcc) {
           const evalAfter = evaluateCanonicalAccountDelinquency(updatedReadings, c, c.consumerType);
+          const normStatus = normalizeConsumerStatus(c.status, c.isDisconnected);
           const isNoticeOrBlocked =
-            c.status === 'Disconnection Notice' ||
-            (c.status as string) === 'disconnection_notice' ||
-            c.status === 'blocked';
+            normStatus === 'Disconnection Notice' ||
+            normStatus === 'blocked';
           const shouldRestore =
             isNoticeOrBlocked &&
-            (newTotalArrears <= 0.5 || evalAfter.hasPartialGoodwill || !evalAfter.isGracePeriodNoticeEligible);
+            (newTotalArrears <= 0.5 || !evalAfter.isGracePeriodNoticeEligible);
+          const finalStatus = shouldRestore ? 'active' : normStatus;
           const nextC: Consumer = {
             ...c,
             outstandingBalance: newTotalArrears,
-            status: shouldRestore ? 'active' : c.status,
+            status: finalStatus,
+            isDisconnected: finalStatus === 'disconnected',
             ...(shouldRestore
               ? {
                   statusUpdatedAt: nowPayIso,
@@ -477,13 +512,15 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
       });
       mockDb.saveConsumers(updatedConsumers);
 
-      // Dismiss/resolve any active disconnection notices for this account since payment has been made
-      const activeNotifs = mockDb.getNotifications(consumerRecord.accountNumber);
-      activeNotifs.forEach(n => {
-        if (n.type === 'disconnection' || (n.title || '').toLowerCase().includes('disconnection')) {
-          mockDb.markNotificationRead(n.id);
-        }
-      });
+      // Dismiss/resolve active disconnection notices only when account arrears are cleared in full
+      if (newTotalArrears <= 0.5) {
+        const activeNotifs = mockDb.getNotifications(consumerRecord.accountNumber);
+        activeNotifs.forEach(n => {
+          if (n.type === 'disconnection' || (n.title || '').toLowerCase().includes('disconnection')) {
+            mockDb.markNotificationRead(n.id);
+          }
+        });
+      }
 
       // 3. Create Official Real-time Notification
       const createdNotif = mockDb.addNotification({
@@ -628,6 +665,20 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
             </div>
           )}
 
+          {/* Disconnection Full-Payment Policy Lock Banner */}
+          {isDisconnectionLocked && (
+            <div className="p-4 bg-amber-950/60 border border-amber-500/45 text-amber-100 rounded-2xl flex items-start space-x-3 text-xs">
+              <AlertTriangle className="h-5 w-5 text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <strong className="font-bold block text-amber-300">Disconnection Policy: Full Payment Required (100%)</strong>
+                <p className="leading-relaxed text-amber-100/90">
+                  Accounts under Disconnection Notice or Disconnection do not accept partial payments. Please upload an Official Receipt covering the full outstanding balance of{' '}
+                  <strong className="font-mono tabular-nums text-white">₱{fullRequiredAmount.toFixed(2)}</strong>.
+                </p>
+              </div>
+            </div>
+          )}
+
           {/* Statement Selection & Outstanding Status */}
           <div className="bg-slate-950 border border-slate-800 rounded-2xl p-4.5 space-y-3">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -648,7 +699,7 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
                   const inc = incMap.get(String(target.id));
                   const st = getCanonicalBillSettlement(target, consumerRecord.consumerType);
                   const net = inc ? inc.incrementalRemaining : st.remainingBalance;
-                  setPaymentAmount(net.toFixed(2));
+                  setPaymentAmount((isDisconnectionLocked ? Math.max(net, accountFullBalance) : net).toFixed(2));
                   setSmartScanResult(null);
                 }
               }}
@@ -1000,14 +1051,16 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
             )}
           </div>
 
-          {/* Settlement Mode Selection: Full vs Partial (Strict 50% Rule) */}
+          {/* Settlement Mode Selection: Full vs Partial */}
           <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <label className="text-xs font-bold text-slate-200">
                 Confirmed Settlement Mode
               </label>
               <span className="text-[11px] font-semibold text-amber-300">
-                Policy: Minimum 50% for Partials
+                {isDisconnectionLocked
+                  ? 'Disconnection Policy: 100% Full Payment Required'
+                  : 'Policy: Minimum 50% for Partials'}
               </span>
             </div>
 
@@ -1016,7 +1069,7 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
                 type="button"
                 onClick={() => {
                   setSettlementType('full');
-                  setPaymentAmount(currentNetDue.toFixed(2));
+                  setPaymentAmount(fullRequiredAmount.toFixed(2));
                   setValidationError(null);
                 }}
                 className={`p-3.5 rounded-2xl border text-left transition cursor-pointer ${
@@ -1030,37 +1083,51 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
                   {settlementType === 'full' && <CheckCircle2 className="h-4 w-4 text-blue-400" />}
                 </div>
                 <span className="text-base font-black font-mono tabular-nums text-white block mt-1">
-                  ₱{currentNetDue.toFixed(2)}
+                  ₱{fullRequiredAmount.toFixed(2)}
                 </span>
-                <span className="text-[11px] text-slate-400">Completely clears statement</span>
+                <span className="text-[11px] text-slate-400">
+                  {isDisconnectionLocked && unpaidReadings.length > 1
+                    ? 'Settles all unpaid cycles in full'
+                    : 'Completely clears statement'}
+                </span>
               </button>
 
               <button
                 type="button"
+                disabled={isDisconnectionLocked}
                 onClick={() => {
+                  if (isDisconnectionLocked) return;
                   setSettlementType('partial');
                   setPaymentAmount(minPartialAmount.toFixed(2));
                   setValidationError(null);
                 }}
-                className={`p-3.5 rounded-2xl border text-left transition cursor-pointer ${
-                  settlementType === 'partial'
-                    ? 'border-amber-500 bg-amber-950/40 ring-2 ring-amber-500/20'
-                    : 'border-slate-800 bg-slate-950 hover:border-slate-700'
+                className={`p-3.5 rounded-2xl border text-left transition ${
+                  isDisconnectionLocked
+                    ? 'border-slate-800 bg-slate-950/50 opacity-45 cursor-not-allowed'
+                    : settlementType === 'partial'
+                    ? 'border-amber-500 bg-amber-950/40 ring-2 ring-amber-500/20 cursor-pointer'
+                    : 'border-slate-800 bg-slate-950 hover:border-slate-700 cursor-pointer'
                 }`}
               >
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold text-amber-400">Partial Payment (≥ 50%)</span>
-                  {settlementType === 'partial' && <CheckCircle2 className="h-4 w-4 text-amber-400" />}
+                  <span className="text-xs font-bold text-amber-400">
+                    {isDisconnectionLocked ? 'Partial Payment (Locked)' : 'Partial Payment (≥ 50%)'}
+                  </span>
+                  {settlementType === 'partial' && !isDisconnectionLocked && <CheckCircle2 className="h-4 w-4 text-amber-400" />}
                 </div>
                 <span className="text-base font-black font-mono tabular-nums text-amber-300 block mt-1">
-                  Min: ₱{minPartialAmount.toFixed(2)}
+                  {isDisconnectionLocked ? 'Not Allowed' : `Min: ₱${minPartialAmount.toFixed(2)}`}
                 </span>
-                <span className="text-[11px] text-slate-400">Must be at least 50% of balance</span>
+                <span className="text-[11px] text-slate-400">
+                  {isDisconnectionLocked
+                    ? 'Disabled under Disconnection Notice — 100% full settlement required'
+                    : 'Must be at least 50% of balance'}
+                </span>
               </button>
             </div>
 
             {/* Partial Payment Amount Input & Quick Chips */}
-            {settlementType === 'partial' && (
+            {settlementType === 'partial' && !isDisconnectionLocked && (
               <div className="p-4 bg-slate-950 border border-amber-500/40 rounded-2xl space-y-3 animate-fade-in">
                 <div className="flex items-center justify-between">
                   <label className="text-xs font-bold text-amber-300">

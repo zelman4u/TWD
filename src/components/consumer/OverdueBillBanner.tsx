@@ -23,6 +23,7 @@ import {
   calculateLatePenalty,
   computeAccountBillIncrementalMap,
   getCanonicalBillSettlement,
+  getNormalizedBillingPeriodKey,
   getReadingEffectiveBillAmount,
 } from '../../utils/tariffCalculator';
 import { formatOdometerReading } from '../../utils/odometer';
@@ -155,15 +156,19 @@ export const OverdueBillBanner: React.FC<OverdueBillBannerProps> = ({
     primarySt.isPartial ||
     effectiveOverdueBills.some((b) => getCanonicalBillSettlement(b, consumerRecord.consumerType).isPartial);
 
-  const overdueFullCyclesCount = effectiveOverdueBills.filter(
-    (b) => getCanonicalBillSettlement(b, consumerRecord.consumerType).qualifiesAsOverdueCycle
-  ).length;
+  const overdueCycleKeys = new Set<string>();
+  effectiveOverdueBills.forEach((b, idx) => {
+    const bSt = getCanonicalBillSettlement(b, consumerRecord.consumerType);
+    if (!bSt.qualifiesAsOverdueCycle) return;
+    const key = getNormalizedBillingPeriodKey(b) || String(b.billingPeriod || b.id || idx).trim().toLowerCase();
+    overdueCycleKeys.add(key);
+  });
+  const overdueFullCyclesCount = overdueCycleKeys.size;
 
   // Check 3-month disconnection notice criteria strictly on genuine unpaid overdue cycles:
-  // When a consumer makes a partial payment, the critical disconnection notice HALTS!
+  // Disconnection accounts require 100% full payment — partial payments do NOT defer or clear disconnection
   const isThreeMonthsOverdue =
     netDue > 0.01 &&
-    !hasPartialPayment &&
     (daysOverdue >= 90 || overdueFullCyclesCount >= 3);
 
   // Standard Tagoloan Water District 10% Late Surcharge on Basic Water Charge
@@ -330,7 +335,7 @@ export const OverdueBillBanner: React.FC<OverdueBillBannerProps> = ({
               <p className="text-[13px] text-slate-300 leading-relaxed">
                 1. Already paid at the Tagoloan Water District Office? Upload a photo of your Official Receipt (OR) to clear this notice.
                 <br />
-                2. Pay online in full or settle at least 50% partial balance to defer service disconnection.
+                2. Settle 100% of your full outstanding balance (₱{netDue.toFixed(2)}) — partial payments are not accepted under Disconnection Notice.
               </p>
             </div>
           </div>
@@ -389,11 +394,17 @@ export const OverdueBillBanner: React.FC<OverdueBillBannerProps> = ({
               </div>
 
               <div className="bg-slate-900 p-3.5 rounded-xl border border-slate-800">
-                <span className="text-xs text-slate-400 block">Base Tariff</span>
+                <span className="text-xs text-slate-400 block">
+                  {grossCost === 0 && primarySt.arrears > 0 ? 'Current Cycle Charge' : 'Base Tariff'}
+                </span>
                 <span className="text-base font-bold font-mono tabular-nums text-white mt-0.5 block">
                   ₱{grossCost.toFixed(2)}
                 </span>
-                <span className="text-[11px] text-slate-400">Cycle: {primaryBill.billingPeriod}</span>
+                <span className="text-[11px] text-slate-400">
+                  {grossCost === 0 && primarySt.arrears > 0
+                    ? `0 m³ usage (₱${primarySt.arrears.toFixed(2)} arrears carried)`
+                    : `Cycle: ${primaryBill.billingPeriod}`}
+                </span>
               </div>
 
               <div className="bg-slate-900 p-3.5 rounded-xl border border-slate-800">
@@ -404,12 +415,12 @@ export const OverdueBillBanner: React.FC<OverdueBillBannerProps> = ({
                 <span className="text-[11px] text-slate-400">Standard surcharge</span>
               </div>
 
-              <div className="bg-slate-900 p-3.5 rounded-xl border border-emerald-500/30">
-                <span className="text-xs text-slate-400 block">Min. 50% to Defer</span>
+              <div className="bg-slate-900 p-3.5 rounded-xl border border-rose-500/30">
+                <span className="text-xs text-slate-400 block">Required Settlement</span>
                 <span className="text-base font-bold font-mono tabular-nums text-emerald-400 mt-0.5 block">
-                  ₱{(Math.round((netDue * 0.50) * 100) / 100).toFixed(2)}
+                  ₱{netDue.toFixed(2)}
                 </span>
-                <span className="text-[11px] text-emerald-300/80">Defers cutting order</span>
+                <span className="text-[11px] text-rose-300/90">100% Full Payment (No Partials)</span>
               </div>
             </div>
 
