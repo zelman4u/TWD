@@ -140,6 +140,7 @@ import {
 import { isFirestoreTransportPaused } from '../firebase';
 import { initRealtimeSocket, sendRealtimeMessage } from '../services/realtimeSocket';
 import { apiClient, safeBackendFetch } from '../services/apiClient';
+import { stripOversizedImagesForSync } from '../services/storageSafe';
 import {
   calculateWaterTariff,
   calculateFranchiseTax,
@@ -1628,7 +1629,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
       if (verifiedAndBilledLocal.length > 0 && (withDelay || billingsSig !== lastPushedBillingsSigRef.current)) {
         lastPushedBillingsSigRef.current = billingsSig;
         apiClient
-          .reconcileBillings({ readings: verifiedAndBilledLocal }, { skipLogging: true })
+          .reconcileBillings({ readings: stripOversizedImagesForSync(verifiedAndBilledLocal) }, { skipLogging: true })
           .then((res) => {
             if (res?.readings && Array.isArray(res.readings) && res.readings.length > 0) {
               const merged = mockDb.mergeExternalReadings(res.readings);

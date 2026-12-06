@@ -5551,24 +5551,49 @@ app.post("/api/billings/reconcile", (req, res) => {
 
   // Stage incoming merges per-record before committing so we can enforce Disconnection Policy:
   // Accounts under Disconnection Notice / Disconnected / Blocked do NOT accept partial payments.
-  const stagedMerges: Array<{ id: string; prev: any; merged: any; accUpper: string }> = [];
+  const stagedMerges: Array<{ id: string; prev: any; merged: any; accUpper: string; isNewPaymentOnRecord: boolean }> = [];
   const accountsWithPaymentTransition = new Set<string>();
+  const isBulkSyncBatch = incoming.length > 1;
 
   for (const r of incoming) {
     if (!r || !r.id || isReadingDeletedServer(r.id)) continue;
     const prev = reconciledBillingRecords.get(r.id);
     const merged = mergeBillingRecordServer(prev, r);
     const accUpper = String(merged.accountNumber || "").replace(/^#/, "").trim().toUpperCase();
-    stagedMerges.push({ id: String(r.id), prev, merged, accUpper });
 
     const prevPaidAmt = Number(prev?.paidAmount || 0);
     const nextPaidAmt = Number(merged.paidAmount || 0);
-    const isPaymentAttempt =
-      merged.status !== "cancelled" &&
-      (merged.paymentStatus === "partial" ||
-        nextPaidAmt > prevPaidAmt + 0.01 ||
-        (prev?.paymentStatus !== "paid" && merged.paymentStatus === "paid"));
-    if (accUpper && isPaymentAttempt) {
+    const prevStatus = String(prev?.paymentStatus || "unpaid").toLowerCase();
+    const nextStatus = String(merged.paymentStatus || "unpaid").toLowerCase();
+
+    let isNewPaymentOnRecord = false;
+    if (merged.status !== "cancelled") {
+      if (prev) {
+        // Existing record: only treat as a payment attempt if paid amount actually increased or status newly transitioned toward paid/partial
+        isNewPaymentOnRecord =
+          nextPaidAmt > prevPaidAmt + 0.01 ||
+          (prevStatus === "unpaid" && (nextStatus === "partial" || nextStatus === "paid")) ||
+          (prevStatus !== "paid" && nextStatus === "paid");
+      } else if (nextStatus === "partial" || nextPaidAmt > 0.01 || nextStatus === "paid") {
+        // Record not yet in memory (e.g. cold boot hydration): distinguish historical pre-notice payments from live new partial attempts
+        const targetConsumer = accUpper
+          ? syncedConsumers.find(c => String(c.accountNumber || "").replace(/^#/, "").trim().toUpperCase() === accUpper)
+          : undefined;
+        const rawPayTs = Date.parse(String(merged.receiptUploadDate || merged.paymentDate || "")) || 0;
+        const noticeTs = targetConsumer?.disconnectionNoticeDate
+          ? Date.parse(String(targetConsumer.disconnectionNoticeDate)) || 0
+          : 0;
+        const isHistoricalPreNotice =
+          rawPayTs > 0 &&
+          ((noticeTs > 0 && rawPayTs < noticeTs - 60_000) || (isBulkSyncBatch && Date.now() - rawPayTs > 12 * 60 * 60 * 1000));
+        if (!isHistoricalPreNotice) {
+          isNewPaymentOnRecord = true;
+        }
+      }
+    }
+
+    stagedMerges.push({ id: String(r.id), prev, merged, accUpper, isNewPaymentOnRecord });
+    if (accUpper && isNewPaymentOnRecord) {
       accountsWithPaymentTransition.add(accUpper);
     }
   }
@@ -5620,9 +5645,11 @@ app.post("/api/billings/reconcile", (req, res) => {
       });
       const postBills = Array.from(postMap.values());
       const postBalance = computeAccountOutstandingBalanceServer(postBills, targetConsumer?.consumerType || "Residential");
-      const hasPartialInBatch = stagedMerges.some(s => s.accUpper === accUpper && s.merged.paymentStatus === "partial");
+      const hasNewPartialAttempt = stagedMerges.some(
+        s => s.accUpper === accUpper && s.isNewPaymentOnRecord && s.merged.paymentStatus === "partial"
+      );
 
-      if (postBalance > 0.5 || hasPartialInBatch) {
+      if (postBalance > 0.5 || hasNewPartialAttempt) {
         return res.status(400).json({
           success: false,
           code: "DISCONNECTION_PARTIAL_PAYMENT_REJECTED",
