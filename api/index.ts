@@ -3360,7 +3360,7 @@ function mergeBillingRecordVercel(prev: any, incoming: any): any {
   };
 }
 
-app.get("/api/billings", async (req, res) => {
+app.get(["/api/billings", "/api/billings/reconcile"], async (req, res) => {
   try {
     const accQuery = String(req.query.accountNumber || "").trim().toUpperCase();
     if (canReadFs()) {

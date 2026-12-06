@@ -8,7 +8,6 @@ import {
   disableNetwork,
   enableNetwork,
 } from 'firebase/firestore';
-import { getAuth } from 'firebase/auth';
 import firebaseConfig from '../firebase-applet-config.json';
 
 // Silence internal Firestore WebChannel backoff spam when free-tier daily quota is exhausted
@@ -115,7 +114,20 @@ try {
   }
 } catch {}
 
-export const auth = getAuth(app);
+export interface MinimalAuthUser {
+  uid?: string | null;
+  email?: string | null;
+  emailVerified?: boolean | null;
+  isAnonymous?: boolean | null;
+  tenantId?: string | null;
+  providerData?: Array<{ providerId?: string | null; email?: string | null }>;
+}
+
+// Portal login uses Tagoloan Water District's custom credential records rather than Firebase OAuth popups.
+// Keeping auth lightweight avoids loading Firebase's hidden __/auth/iframe on custom domains.
+export const auth: { currentUser: MinimalAuthUser | null } = {
+  currentUser: null,
+};
 
 // Validate connection to Firestore server on initial application boot (bounded so ad-blockers never stall or spam Write/channel)
 export async function validateFirestoreConnection(): Promise<boolean> {

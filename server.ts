@@ -4507,18 +4507,27 @@ function parseCalendarDateServer(value?: string | null): Date | null {
   return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
 
+const FULL_MONTH_NAMES_SERVER = [
+  "January", "February", "March", "April", "May", "June",
+  "July", "August", "September", "October", "November", "December"
+] as const;
+
+function formatMonthYearLabelServer(d: Date): string {
+  return `${FULL_MONTH_NAMES_SERVER[d.getMonth()]} ${d.getFullYear()}`;
+}
+
 function deriveBillingPeriodFromScheduleServer(readingDate?: string | null, dueDate?: string | null): string {
   const parsedDue = parseCalendarDateServer(dueDate);
   if (parsedDue) {
-    return parsedDue.toLocaleDateString("en-US", { month: "long", year: "numeric" });
+    return formatMonthYearLabelServer(parsedDue);
   }
   const parsedRead = parseCalendarDateServer(readingDate);
   if (parsedRead) {
     const cycleDue = new Date(parsedRead.getTime());
     cycleDue.setDate(cycleDue.getDate() + 15);
-    return cycleDue.toLocaleDateString("en-US", { month: "long", year: "numeric" });
+    return formatMonthYearLabelServer(cycleDue);
   }
-  return new Date().toLocaleDateString("en-US", { month: "long", year: "numeric" });
+  return formatMonthYearLabelServer(new Date());
 }
 
 function repairMismatchedBillingPeriodServer(
@@ -4529,12 +4538,10 @@ function repairMismatchedBillingPeriodServer(
   const trimmedPeriod = String(billingPeriod || "").trim();
   const parsedDue = parseCalendarDateServer(dueDate);
   if (!parsedDue) return trimmedPeriod || undefined;
-  const dueMonthLabel = parsedDue.toLocaleDateString("en-US", { month: "long", year: "numeric" });
+  const dueMonthLabel = formatMonthYearLabelServer(parsedDue);
   if (!trimmedPeriod) return dueMonthLabel;
   const parsedRead = parseCalendarDateServer(readingDate);
-  const readMonthLabel = parsedRead
-    ? parsedRead.toLocaleDateString("en-US", { month: "long", year: "numeric" })
-    : "";
+  const readMonthLabel = parsedRead ? formatMonthYearLabelServer(parsedRead) : "";
   const periodMatchesDue = trimmedPeriod.toLowerCase() === dueMonthLabel.toLowerCase();
   const periodMatchesRead = Boolean(readMonthLabel && trimmedPeriod.toLowerCase() === readMonthLabel.toLowerCase());
   if (!periodMatchesDue && !periodMatchesRead) {
@@ -5525,7 +5532,7 @@ function mergeBillingRecordServer(prev: any, incoming: any): any {
   });
 }
 
-app.get("/api/billings", (req, res) => {
+app.get(["/api/billings", "/api/billings/reconcile"], (req, res) => {
   const accQuery = String(req.query.accountNumber || "").trim().toUpperCase();
   let list = Array.from(reconciledBillingRecords.values());
   if (accQuery) {
@@ -8616,6 +8623,17 @@ const pushedMeterSignatures = new Map<string, string>();
 const pushedSystemReaderSignatures = new Map<string, string>();
 const pushedSystemReadingIds = new Set<string>();
 let isMobileSyncInFlight = false;
+let pullReadersInFlight: Promise<number> | null = null;
+let pullReadingsInFlight: Promise<number> | null = null;
+let pushMobileInFlight: Promise<void> | null = null;
+let systemPeerSyncInFlight: Promise<void> | null = null;
+let wsSyncDebounceTimer: NodeJS.Timeout | null = null;
+const pendingWsSyncFlags = {
+  pullReaders: false,
+  pullReadings: false,
+  syncSystem: false,
+  pushMobile: false,
+};
 let mobileWsClient: WebSocket | null = null;
 let mobileWsPingTimer: NodeJS.Timeout | null = null;
 let mobileWsReconnectTimer: NodeJS.Timeout | null = null;
@@ -8888,10 +8906,12 @@ async function forwardReadingDecisionToMobileTerminal(
 }
 
 async function pullReadersFromMobileTerminal(): Promise<number> {
-  try {
-    const resp = await fetchMobileTerminal("/api/readers", { method: "GET" });
-    if (!resp.ok) return registeredStaff.length;
-    const data = await resp.json();
+  if (pullReadersInFlight) return pullReadersInFlight;
+  pullReadersInFlight = (async () => {
+    try {
+      const resp = await fetchMobileTerminal("/api/readers", { method: "GET" });
+      if (!resp.ok) return registeredStaff.length;
+      const data = await resp.json();
     const remoteReaders: any[] = Array.isArray(data)
       ? data
       : Array.isArray(data?.readers)
@@ -9031,9 +9051,13 @@ async function pullReadersFromMobileTerminal(): Promise<number> {
     ).length;
     mobileBridgeState.syncedReadersCount = activeCount;
     return activeCount;
-  } catch {
-    return registeredStaff.length;
-  }
+    } catch {
+      return registeredStaff.length;
+    } finally {
+      pullReadersInFlight = null;
+    }
+  })();
+  return pullReadersInFlight;
 }
 
 function ingestMobileReadingRecordServer(
@@ -9196,8 +9220,10 @@ function ingestMobileReadingRecordServer(
 }
 
 async function pullReadingsFromMobileTerminal(): Promise<number> {
-  try {
-    let remoteReadings: any[] = [];
+  if (pullReadingsInFlight) return pullReadingsInFlight;
+  pullReadingsInFlight = (async () => {
+    try {
+      let remoteReadings: any[] = [];
     for (const endpoint of ["/api/readings", "/api/readings/pending", "/api/sync/readings"]) {
       try {
         const resp = await fetchMobileTerminal(endpoint, { method: "GET" });
@@ -9252,14 +9278,21 @@ async function pullReadingsFromMobileTerminal(): Promise<number> {
 
     mobileBridgeState.syncedReadingsCount = pendingMobileReadings.length;
     return pendingMobileReadings.length;
-  } catch {
-    return pendingMobileReadings.length;
-  }
+    } catch {
+      return pendingMobileReadings.length;
+    } finally {
+      pullReadingsInFlight = null;
+    }
+  })();
+  return pullReadingsInFlight;
 }
 
 async function pushValidatedConsumersAndMetersToMobile(forceAll = false): Promise<void> {
-  const validatedConsumers = syncedConsumers.filter(isValidatedConsumerForReader);
-  mobileBridgeState.syncedConsumersCount = validatedConsumers.length;
+  if (pushMobileInFlight) return pushMobileInFlight;
+  pushMobileInFlight = (async () => {
+    try {
+      const validatedConsumers = syncedConsumers.filter(isValidatedConsumerForReader);
+      mobileBridgeState.syncedConsumersCount = validatedConsumers.length;
 
   // Always check remote consumers on Mobile Terminal so we only push missing or changed records (rate-limit safe)
   const remoteConsumerMap = new Map<string, any>();
@@ -9332,6 +9365,11 @@ async function pushValidatedConsumersAndMetersToMobile(forceAll = false): Promis
       await forwardMeterStatusToMobileTerminal(cleanTag, m.status, m.remarks, m.statusUpdatedBy);
     }
   }
+    } finally {
+      pushMobileInFlight = null;
+    }
+  })();
+  return pushMobileInFlight;
 }
 
 async function syncWithSystemSitePeer(forceAll = false): Promise<void> {
@@ -9341,6 +9379,9 @@ async function syncWithSystemSitePeer(forceAll = false): Promise<void> {
     mobileBridgeState.systemSiteConnected = true;
     return;
   }
+  if (systemPeerSyncInFlight) return systemPeerSyncInFlight;
+  systemPeerSyncInFlight = (async () => {
+    try {
 
   let storeChanged = false;
   let billingsChanged = false;
@@ -9723,6 +9764,43 @@ async function syncWithSystemSitePeer(forceAll = false): Promise<void> {
   if (storeChanged) {
     savePortalSyncStore();
   }
+    } finally {
+      systemPeerSyncInFlight = null;
+    }
+  })();
+  return systemPeerSyncInFlight;
+}
+
+function scheduleWsBridgeSync(opts: {
+  pullReaders?: boolean;
+  pullReadings?: boolean;
+  syncSystem?: boolean;
+  pushMobile?: boolean;
+}): void {
+  if (opts.pullReaders) pendingWsSyncFlags.pullReaders = true;
+  if (opts.pullReadings) pendingWsSyncFlags.pullReadings = true;
+  if (opts.syncSystem) pendingWsSyncFlags.syncSystem = true;
+  if (opts.pushMobile) pendingWsSyncFlags.pushMobile = true;
+  if (wsSyncDebounceTimer) return;
+  wsSyncDebounceTimer = setTimeout(async () => {
+    wsSyncDebounceTimer = null;
+    const runPullReaders = pendingWsSyncFlags.pullReaders;
+    const runPullReadings = pendingWsSyncFlags.pullReadings;
+    const runSyncSystem = pendingWsSyncFlags.syncSystem;
+    const runPushMobile = pendingWsSyncFlags.pushMobile;
+    pendingWsSyncFlags.pullReaders = false;
+    pendingWsSyncFlags.pullReadings = false;
+    pendingWsSyncFlags.syncSystem = false;
+    pendingWsSyncFlags.pushMobile = false;
+    try {
+      if (runPullReaders) await pullReadersFromMobileTerminal();
+      if (runPullReadings) await pullReadingsFromMobileTerminal();
+      if (runSyncSystem) await syncWithSystemSitePeer(false);
+      if (runPushMobile) await pushValidatedConsumersAndMetersToMobile(false);
+    } catch {
+      // Handled by next periodic cycle
+    }
+  }, 1200);
 }
 
 async function runFullMobileBridgeSync(forceAllPush = false): Promise<typeof mobileBridgeState> {
@@ -9780,9 +9858,7 @@ function connectSystemSiteWebSocket(): void {
         }
       }, 25000);
 
-      syncWithSystemSitePeer(false)
-        .then(() => pushValidatedConsumersAndMetersToMobile(false))
-        .catch(() => {});
+      scheduleWsBridgeSync({ syncSystem: true, pushMobile: true });
     });
 
     ws.on("message", (raw) => {
@@ -9817,9 +9893,7 @@ function connectSystemSiteWebSocket(): void {
           eventType === "INSTALLATION_REQUEST_SUBMITTED" ||
           eventType === "INSTALLATION_REQUEST_UPDATED"
         ) {
-          syncWithSystemSitePeer(false)
-            .then(() => pushValidatedConsumersAndMetersToMobile(false))
-            .catch(() => {});
+          scheduleWsBridgeSync({ syncSystem: true, pushMobile: true });
         }
       } catch {
         // Ignore non-JSON frames
@@ -9925,17 +9999,13 @@ function connectMobileTerminalWebSocket(): void {
               });
             }
           }
-          pullReadingsFromMobileTerminal()
-            .then(() => syncWithSystemSitePeer(false))
-            .catch(() => {});
+          scheduleWsBridgeSync({ pullReadings: true, syncSystem: true });
         } else if (
           eventType === "READER_REGISTERED_ACTIVE" ||
           eventType === "READER_ACCOUNT_TERMINATED" ||
           eventType === "READER_STATUS_CHANGED"
         ) {
-          pullReadersFromMobileTerminal()
-            .then(() => syncWithSystemSitePeer(false))
-            .catch(() => {});
+          scheduleWsBridgeSync({ pullReaders: true, syncSystem: true });
         }
       } catch {
         // Ignore non-JSON frames
