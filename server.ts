@@ -8547,11 +8547,11 @@ app.delete("/api/meters/:meterNumber", (req, res) => {
 
 // ============================================================================
 // 11. BIDIRECTIONAL LIVE BRIDGE TO SYSTEM SITE & MOBILE FIELD TERMINAL
-// Connects Central Node <-> https://twd-8135.onrender.com <-> https://meterreader.onrender.com
+// Connects Central Node <-> https://twd-8135.onrender.com <-> https://meterreader-tyy5.onrender.com
 // ============================================================================
 const CANONICAL_SYSTEM_SITE_HOST = "twd-8135.onrender.com";
 const CANONICAL_SYSTEM_SITE_URL = `https://${CANONICAL_SYSTEM_SITE_HOST}`;
-const CANONICAL_MOBILE_TERMINAL_HOST = "meterreader.onrender.com";
+const CANONICAL_MOBILE_TERMINAL_HOST = "meterreader-tyy5.onrender.com";
 const CANONICAL_MOBILE_TERMINAL_URL = `https://${CANONICAL_MOBILE_TERMINAL_HOST}`;
 
 const rawSystemSiteEnvUrl = (

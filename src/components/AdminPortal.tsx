@@ -210,7 +210,7 @@ import {
 } from '../utils/odometer';
 
 const CANONICAL_SYSTEM_SITE_HOST = 'twd-8135.onrender.com';
-const CANONICAL_MOBILE_TERMINAL_HOST = 'meterreader.onrender.com';
+const CANONICAL_MOBILE_TERMINAL_HOST = 'meterreader-tyy5.onrender.com';
 
 const rawViteSystemSiteUrl = (
   (import.meta as any).env?.VITE_SYSTEM_SITE_URL || ''
@@ -3297,7 +3297,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
     // Permanently erase across all keys, users, readers, route assignments, and Firestore
     mockDb.deleteReader(reader.id, reader.employeeId, reader.email, reader.username, reader.name);
     
-    // Propagate termination to Central Web & Mobile Field Terminal (https://meterreader.onrender.com)
+    // Propagate termination to Central Web & Mobile Field Terminal (https://meterreader-tyy5.onrender.com)
     try {
       await apiClient.delete(`/api/staff/${encodeURIComponent(reader.id)}`, { 
         employeeId: reader.employeeId, 
@@ -3510,7 +3510,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
       const savedMeters = await mockDb.saveMeterAsync(updatedMeterObj, lookupSerial || updatedMeterObj.meterNumber);
       setMeters(savedMeters);
 
-      // 1b. Dispatch real-time meter status update to Central Backend & Mobile Field Terminal (https://meterreader.onrender.com)
+      // 1b. Dispatch real-time meter status update to Central Backend & Mobile Field Terminal (https://meterreader-tyy5.onrender.com)
       apiClient
         .syncMeterStatus(updatedMeterObj.meterNumber, {
           status: newStatus,
@@ -4363,7 +4363,7 @@ export default function AdminPortal({ currentUser, onLogout }: AdminPortalProps)
     loadAllDataFromStore();
   };
 
-  // Action: Manual Two-Way Sync with Live Mobile Field Terminal (https://meterreader.onrender.com)
+  // Action: Manual Two-Way Sync with Live Mobile Field Terminal (https://meterreader-tyy5.onrender.com)
   const handleSyncMobileTerminalNow = async () => {
     if (isSyncingMobileBridge) return;
     setIsSyncingMobileBridge(true);

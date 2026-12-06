@@ -308,7 +308,7 @@ export default function LandingPage({ announcements, onNavigate }: LandingPagePr
                 Register New Account
               </button>
               <a
-                href="https://meterreader.onrender.com/"
+                href="https://meterreader-tyy5.onrender.com/"
                 target="_blank"
                 rel="noopener noreferrer"
                 onClick={() => setMobileMenuOpen(false)}
@@ -1011,7 +1011,7 @@ export default function LandingPage({ announcements, onNavigate }: LandingPagePr
                   </a>
                 )}
                 <a
-                  href="https://meterreader.onrender.com/"
+                  href="https://meterreader-tyy5.onrender.com/"
                   target="_blank"
                   rel="noopener noreferrer"
                   className="flex items-center justify-between p-3 rounded-xl bg-slate-900 hover:bg-slate-850 border border-slate-800 text-xs font-bold text-sky-300 transition group"
